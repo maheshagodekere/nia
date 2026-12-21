@@ -1,0 +1,25 @@
+# Nia
+
+Nia is a single-user personal assistant designed as a multi-capability shell whose v1 ships the **Bookmark** **Capability** for capturing URLs into concise, tagged summaries for later recall and browsing.
+
+## Language
+
+**Capability**:
+A distinct functional domain hosted by Nia's assistant shell (v1 ships only the **Bookmark** capability).
+_Avoid_: plugin, skill, module, tool
+
+**Bookmark**:
+A URL saved by the user, together with its source metadata, generated summary, extraction completeness (full vs. partial/preview), and assigned **Tags**.
+_Avoid_: link, saved URL, item, entry, summary
+
+**Tag**:
+A normalized keyword attached to one or more **Bookmarks** for grouping and filtering.
+_Avoid_: label, category, topic
+
+**Capture**:
+The stateful lifecycle of turning a submitted URL into a persisted **Bookmark**, moving through visible processing stages from acceptance (`Queued`) through processing to completion (full or partial/preview).
+_Avoid_: ingestion, import, job, capture job
+
+**Tag Dashboard**:
+The single-user web interface for browsing, filtering by **Tag**, curating, and reading **Bookmarks**.
+_Avoid_: web app, portal, admin panel
