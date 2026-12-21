@@ -1,0 +1,174 @@
+/* Visually distinct dark floating bar so it is obviously NOT part of the evaluated UI. */
+
+.proto-dock-wrap {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+.proto-state-popover {
+  background: rgba(15, 23, 42, 0.96);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  width: min(760px, calc(100vw - 28px));
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(10px);
+}
+
+.proto-state-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: #94a3b8;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.proto-state-last {
+  color: #38bdf8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proto-state-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 4px 16px;
+}
+
+.proto-state-grid strong {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.proto-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+  padding: 6px 10px;
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+  font-size: 12.5px;
+}
+
+.proto-pill-tag {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  background: #f59e0b;
+  color: #111827;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.proto-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.proto-variant-label {
+  font-weight: 600;
+  color: #f8fafc;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.proto-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.07);
+  color: #f8fafc;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.proto-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.proto-divider {
+  width: 1px;
+  height: 18px;
+  background: rgba(148, 163, 184, 0.28);
+}
+
+.proto-seed-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.proto-muted-icon {
+  color: #94a3b8;
+  margin-right: 2px;
+}
+
+.proto-seed-btn,
+.proto-util-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.proto-seed-btn:hover,
+.proto-util-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.proto-seed-btn.is-active,
+.proto-util-btn.is-active {
+  background: #38bdf8;
+  border-color: #38bdf8;
+  color: #082f49;
+  font-weight: 600;
+}
+
+@media (max-width: 720px) {
+  .proto-bar {
+    border-radius: 16px;
+    padding: 8px 10px;
+  }
+  .proto-divider {
+    display: none;
+  }
+}

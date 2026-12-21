@@ -1,0 +1,235 @@
+/* Shared base reset + lightweight TagInput styling + Prototype Mobile Preview Frame */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+/* Shared inline TagInput control */
+.nia-add-tag-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px dashed #cbd5e1;
+  background: transparent;
+  color: #64748b;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.nia-add-tag-trigger.is-compact {
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+
+.nia-add-tag-trigger:hover:not(:disabled) {
+  border-color: #64748b;
+  color: #0f172a;
+}
+
+.nia-add-tag-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.nia-add-tag-box {
+  position: relative;
+  display: inline-block;
+}
+
+.nia-add-tag-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.nia-add-tag-input {
+  width: 118px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid #64748b;
+  background: #ffffff;
+  font-size: 12px;
+  color: #0f172a;
+  outline: none;
+}
+
+.nia-add-tag-save {
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: none;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.nia-add-tag-cancel {
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #64748b;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.nia-add-tag-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 210px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
+  padding: 6px;
+  z-index: 60;
+}
+
+.nia-add-tag-preview {
+  font-size: 11px;
+  color: #475569;
+  padding: 3px 6px 5px;
+  border-bottom: 1px solid #f1f5f9;
+  margin-bottom: 4px;
+}
+
+.nia-add-tag-preview code {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.nia-add-tag-error {
+  font-size: 11px;
+  color: #be123c;
+  padding: 3px 6px;
+  font-weight: 500;
+}
+
+.nia-add-tag-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nia-add-tag-sugg-btn {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: #1e293b;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nia-add-tag-sugg-btn:hover {
+  background: #f1f5f9;
+}
+
+.nia-add-tag-sugg-count {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+/* Mobile 390px preview wrapper */
+.proto-mobile-stage {
+  min-height: 100vh;
+  background: #1e293b;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 20px 16px 100px;
+}
+
+.proto-mobile-frame {
+  width: 390px;
+  height: 780px;
+  background: #ffffff;
+  border-radius: 28px;
+  border: 6px solid #0f172a;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.proto-mobile-notch {
+  background: #0f172a;
+  color: #94a3b8;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  text-align: center;
+  padding: 4px 0 6px;
+  letter-spacing: 0.06em;
+  flex-shrink: 0;
+}
+
+.proto-mobile-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+}
+
+.proto-mobile-viewport .vb-shell {
+  height: 100%;
+}
+
+/* Action feedback toast */
+.proto-toast {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 9998;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  padding: 9px 13px;
+  border-radius: 10px;
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+}
+
+.proto-toast-undo {
+  border: 1px solid #38bdf8;
+  background: transparent;
+  color: #38bdf8;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}

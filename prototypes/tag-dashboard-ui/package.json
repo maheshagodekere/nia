@@ -1,0 +1,22 @@
+{
+  "name": "nia-prototype-tag-dashboard-ui",
+  "private": true,
+  "description": "THROWAWAY PROTOTYPE (Issue #7): Three structurally distinct Tag Dashboard UI variants (A/B/C) with Seed 10 / Seed 100 mock Bookmarks. NEVER merge to main.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5179",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}
