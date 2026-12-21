@@ -1,0 +1,14 @@
+{
+  "name": "nia-prototype-url-extraction-spike",
+  "private": true,
+  "description": "THROWAWAY PROTOTYPE (Issue #14): Empirical validation of Nia's provisional 4-stage URL extraction waterfall against docs/fixtures/sample-urls.json. NEVER merge to main.",
+  "type": "module",
+  "scripts": {
+    "spike": "node run-spike.ts"
+  },
+  "dependencies": {
+    "defuddle": "latest",
+    "linkedom": "latest",
+    "playwright-core": "latest"
+  }
+}
