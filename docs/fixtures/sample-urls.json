@@ -1,0 +1,121 @@
+{
+  "description": "Real-world sample URL corpus for Nia's Capture pipeline, platform extractors, URL canonicalization, and No-Denial fallback policy.",
+  "sourceTicket": "https://github.com/maheshagodekere/nia/issues/6",
+  "count": 11,
+  "samples": [
+    {
+      "id": "x-vibe-coding",
+      "category": "x",
+      "url": "https://x.com/karpathy/status/1886192184808149383",
+      "label": "Andrej Karpathy — 'vibe coding' post",
+      "telegramNote": null,
+      "exercises": [
+        "x.com single-post extraction (FxEmbed / syndication / oEmbed)"
+      ]
+    },
+    {
+      "id": "x-context-engineering",
+      "category": "x",
+      "url": "https://x.com/karpathy/status/1937902205765607626",
+      "label": "Andrej Karpathy — 'context engineering' post",
+      "telegramNote": null,
+      "exercises": [
+        "x.com post extraction with quote/reply context"
+      ]
+    },
+    {
+      "id": "yt-karpathy-intro-llms",
+      "category": "youtube",
+      "url": "https://www.youtube.com/watch?v=zjkBMFhNj_g",
+      "label": "Andrej Karpathy — Intro to Large Language Models",
+      "telegramNote": null,
+      "exercises": [
+        "YouTube long-form video transcript + chapter metadata via yt-dlp"
+      ]
+    },
+    {
+      "id": "yt-3b1b-attention",
+      "category": "youtube",
+      "url": "https://www.youtube.com/watch?v=eMlx5fFNoYc",
+      "label": "3Blue1Brown — Attention in Transformers, step-by-step",
+      "telegramNote": null,
+      "exercises": [
+        "YouTube technical video captions + metadata extraction"
+      ]
+    },
+    {
+      "id": "medium-agent-patterns",
+      "category": "medium",
+      "url": "https://medium.com/@devbehindyou/ai-agent-architecture-patterns-ce4bcf170b3f",
+      "label": "Medium — AI Agent Architecture Patterns",
+      "telegramNote": null,
+      "exercises": [
+        "medium.com/@user routing",
+        "paywall/member-only preview detection and partial completeness"
+      ]
+    },
+    {
+      "id": "medium-inside-ai-agent",
+      "category": "medium",
+      "url": "https://akatekhanh.medium.com/what-actually-goes-inside-an-ai-agent-1a07cd08c898",
+      "label": "Medium — What Actually Goes Inside an AI Agent",
+      "telegramNote": null,
+      "exercises": [
+        "*.medium.com subdomain routing",
+        "paywall/member-only preview detection and partial completeness"
+      ]
+    },
+    {
+      "id": "instagram-reel-1",
+      "category": "instagram",
+      "url": "https://www.instagram.com/reel/DhB6K9So6dm/?avpt=MXkwa2JkZ2Qyd3Z4aA%3D%3D",
+      "label": "Instagram Reel (AI) with avpt tracking query param",
+      "telegramNote": null,
+      "exercises": [
+        "Instagram /reel/ login-wall fallback (public og:* + tokenless oEmbed)",
+        "tracking query parameter stripping during URL canonicalization (avpt)"
+      ]
+    },
+    {
+      "id": "instagram-reel-2",
+      "category": "instagram",
+      "url": "https://www.instagram.com/reel/DgPJZqIJ_Pm/?lqvp=ajNsczlyM2p5b3lz",
+      "label": "Instagram Reel (AI) with lqvp tracking query param and Telegram note",
+      "telegramNote": "Great Claude vibe-coding security checklist to review before shipping",
+      "exercises": [
+        "Instagram /reel/ login-wall fallback + user Telegram note enrichment",
+        "tracking query parameter stripping during URL canonicalization (lqvp)"
+      ]
+    },
+    {
+      "id": "web-anthropic-agents",
+      "category": "web",
+      "url": "https://resources.anthropic.com/building-effective-ai-agents",
+      "label": "Anthropic — Building Effective AI Agents",
+      "telegramNote": null,
+      "exercises": [
+        "modern JS/web engineering article extraction (Defuddle vs. Playwright fallback)"
+      ]
+    },
+    {
+      "id": "web-simon-willison-tag-feed",
+      "category": "web",
+      "url": "https://simonwillison.net/tags/ai-assisted-programming/",
+      "label": "Simon Willison — AI-Assisted Programming tag feed",
+      "telegramNote": null,
+      "exercises": [
+        "non-article tag/index feed page extraction behavior"
+      ]
+    },
+    {
+      "id": "github-openhack",
+      "category": "github",
+      "url": "https://github.com/openhackai/OpenHack",
+      "label": "GitHub — openhackai/OpenHack repository",
+      "telegramNote": null,
+      "exercises": [
+        "GitHub repository page / README & metadata extraction"
+      ]
+    }
+  ]
+}
