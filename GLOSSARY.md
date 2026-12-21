@@ -1,11 +1,15 @@
 # Nia
 
-Nia is a single-user personal assistant designed as a multi-capability shell whose v1 ships the **Bookmark** **Capability** for capturing URLs into concise, tagged summaries for later recall and browsing.
+Nia is a single-user personal assistant built as a multi-**Capability** **Assistant Shell** whose v1 ships the **Bookmark** **Capability** for capturing URLs into concise, tagged summaries for later recall and browsing.
 
 ## Language
 
+**Assistant Shell**:
+The shared single-process host that owns transport, authentication, routing, shared infrastructure, and web framing for every registered **Capability**.
+_Avoid_: core, framework, runtime, host, plugin host
+
 **Capability**:
-A distinct functional domain hosted by Nia's assistant shell (v1 ships only the **Bookmark** capability).
+A distinct functional domain hosted by Nia's **Assistant Shell** (v1 ships only the **Bookmark** **Capability**).
 _Avoid_: plugin, skill, module, tool
 
 **Bookmark**:
