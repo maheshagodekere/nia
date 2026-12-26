@@ -126,8 +126,16 @@ export interface BookmarkRepository {
   enqueueCapture(input: EnqueueCaptureInput): CaptureRow;
   getCaptureById(id: number): CaptureRow | null;
   findActiveCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
+  findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
+  listFailedCaptures(): CaptureRow[];
   setCaptureStatusMessageId(captureId: number, statusMessageId: number, nowMs: number): void;
   claimNextCapture(workerId: string, nowMs: number, leaseDurationMs?: number): CaptureRow | null;
+  renewCaptureLease(
+    captureId: number,
+    workerId: string,
+    leaseExpiresAt: number,
+    nowMs: number,
+  ): void;
   markCaptureSummarizing(captureId: number, extractedPayloadJson: string, nowMs: number): void;
   markCaptureFailed(
     captureId: number,
@@ -135,6 +143,14 @@ export interface BookmarkRepository {
     errorMessage: string,
     nowMs: number,
   ): void;
+  retryFailedCapture(
+    captureId: number,
+    nowMs: number,
+    additionalUserNote?: string | null,
+  ): CaptureRow | null;
+  dismissFailedCapture(captureId: number, nowMs: number): CaptureRow | null;
+  recoverInterruptedCaptures(nowMs: number): number;
+  recoverStaleLeases(nowMs: number): number;
   completeCaptureWithBookmark(input: CompleteCaptureWithBookmarkInput): BookmarkDto;
   completeCaptureWithExistingBookmark(
     input: CompleteCaptureWithExistingBookmarkInput,
@@ -147,14 +163,12 @@ export interface BookmarkRepository {
   getCounts(): { readonly bookmarkCount: number; readonly queuedCaptures: number; readonly failedCaptures: number };
   // Capture queue lifecycle, dedup, recovery, sweeping, and Re-extract helpers (Ticket #22)
   findCaptureByReplayKey(chatId: number, messageId: number, canonicalUrl: string): CaptureRow | null;
-  findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
   mergeActiveCaptureUserNote(
     captureId: number,
     additionalUserNote: string | null,
     nowMs: number,
   ): { capture: CaptureRow | null; added: boolean };
   requeueFailedCapture(captureId: number, options: RequeueFailedCaptureOptions): CaptureRow | null;
-  recoverInterruptedCaptures(nowMs: number): number;
   sweepStaleLeases(nowMs: number): number;
   pruneExpiredCaptures(nowMs: number, retentionDays?: number): number;
   markCaptureDismissed(captureId: number, nowMs: number): void;
@@ -288,6 +302,32 @@ export function createBookmarkRepository(
       );
     },
 
+    findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null {
+      return (
+        db
+          .select()
+          .from(captures)
+          .where(
+            and(
+              eq(captures.canonicalUrl, canonicalUrl),
+              eq(captures.status, 'failed'),
+            ),
+          )
+          .orderBy(desc(captures.updatedAt), desc(captures.id))
+          .limit(1)
+          .get() ?? null
+      );
+    },
+
+    listFailedCaptures(): CaptureRow[] {
+      return db
+        .select()
+        .from(captures)
+        .where(eq(captures.status, 'failed'))
+        .orderBy(desc(captures.updatedAt), desc(captures.id))
+        .all();
+    },
+
     setCaptureStatusMessageId(captureId: number, statusMessageId: number, nowMs: number): void {
       db.update(captures)
         .set({
@@ -338,6 +378,23 @@ export function createBookmarkRepository(
       });
     },
 
+    renewCaptureLease(
+      captureId: number,
+      workerId: string,
+      leaseExpiresAt: number,
+      nowMs: number,
+    ): void {
+      runInImmediateTransaction(() => {
+        db.update(captures)
+          .set({
+            leaseExpiresAt,
+            updatedAt: nowMs,
+          })
+          .where(and(eq(captures.id, captureId), eq(captures.workerId, workerId)))
+          .run();
+      });
+    },
+
     markCaptureSummarizing(captureId: number, extractedPayloadJson: string, nowMs: number): void {
       runInImmediateTransaction(() => {
         db.update(captures)
@@ -369,6 +426,141 @@ export function createBookmarkRepository(
           })
           .where(eq(captures.id, captureId))
           .run();
+      });
+    },
+
+    retryFailedCapture(
+      captureId: number,
+      nowMs: number,
+      additionalUserNote?: string | null,
+    ): CaptureRow | null {
+      return runInImmediateTransaction(() => {
+        const existing = db
+          .select()
+          .from(captures)
+          .where(and(eq(captures.id, captureId), eq(captures.status, 'failed')))
+          .get();
+
+        if (!existing) return null;
+
+        // Guard against partial unique index collision if another active capture already exists for this URL
+        const activeConflict = db
+          .select({ id: captures.id })
+          .from(captures)
+          .where(
+            and(
+              eq(captures.canonicalUrl, existing.canonicalUrl),
+              inArray(captures.status, ['queued', 'extracting', 'summarizing']),
+            ),
+          )
+          .get();
+        if (activeConflict) return null;
+
+        const { merged, added } = mergeDistinctUserNote(
+          existing.userNote,
+          additionalUserNote ?? null,
+        );
+
+        let updatedPayloadJson = existing.extractedPayloadJson;
+        if (added && updatedPayloadJson) {
+          try {
+            const parsed = JSON.parse(updatedPayloadJson) as Record<string, unknown>;
+            parsed.userNote = merged;
+            updatedPayloadJson = JSON.stringify(parsed);
+          } catch {
+            // Preserve raw checkpoint if unparseable
+          }
+        }
+
+        const updated = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            userNote: merged,
+            extractedPayloadJson: updatedPayloadJson,
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+
+        return updated ?? null;
+      });
+    },
+
+    dismissFailedCapture(captureId: number, nowMs: number): CaptureRow | null {
+      return runInImmediateTransaction(() => {
+        const existing = db
+          .select()
+          .from(captures)
+          .where(and(eq(captures.id, captureId), eq(captures.status, 'failed')))
+          .get();
+
+        if (!existing) return null;
+
+        const updated = db
+          .update(captures)
+          .set({
+            status: 'dismissed',
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            extractedPayloadJson: null,
+            updatedAt: nowMs,
+            completedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+
+        return updated ?? null;
+      });
+    },
+
+    recoverInterruptedCaptures(nowMs: number): number {
+      return runInImmediateTransaction(() => {
+        const result = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            updatedAt: nowMs,
+          })
+          .where(inArray(captures.status, ['extracting', 'summarizing']))
+          .run();
+
+        return result.changes;
+      });
+    },
+
+    recoverStaleLeases(nowMs: number): number {
+      return runInImmediateTransaction(() => {
+        const result = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            updatedAt: nowMs,
+          })
+          .where(
+            and(
+              inArray(captures.status, ['extracting', 'summarizing']),
+              isNotNull(captures.leaseExpiresAt),
+              lte(captures.leaseExpiresAt, nowMs),
+            ),
+          )
+          .run();
+
+        return result.changes;
       });
     },
 
@@ -649,20 +841,6 @@ export function createBookmarkRepository(
       );
     },
 
-    findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null {
-      return (
-        db
-          .select()
-          .from(captures)
-          .where(
-            and(eq(captures.canonicalUrl, canonicalUrl), eq(captures.status, 'failed')),
-          )
-          .orderBy(desc(captures.updatedAt), desc(captures.id))
-          .limit(1)
-          .get() ?? null
-      );
-    },
-
     mergeActiveCaptureUserNote(
       captureId: number,
       additionalUserNote: string | null,
@@ -694,15 +872,40 @@ export function createBookmarkRepository(
         if (!existing || existing.status !== 'failed') {
           return null;
         }
-        const { merged } = mergeDistinctUserNote(
+        const activeConflict = db
+          .select({ id: captures.id })
+          .from(captures)
+          .where(
+            and(
+              eq(captures.canonicalUrl, existing.canonicalUrl),
+              inArray(captures.status, ['queued', 'extracting', 'summarizing']),
+            ),
+          )
+          .get();
+        if (activeConflict) return null;
+
+        const { merged, added } = mergeDistinctUserNote(
           existing.userNote,
           options.additionalUserNote ?? null,
         );
+
+        let updatedPayloadJson = existing.extractedPayloadJson;
+        if (added && updatedPayloadJson) {
+          try {
+            const parsed = JSON.parse(updatedPayloadJson) as Record<string, unknown>;
+            parsed.userNote = merged;
+            updatedPayloadJson = JSON.stringify(parsed);
+          } catch {
+            // Preserve raw checkpoint if unparseable
+          }
+        }
+
         const updated = db
           .update(captures)
           .set({
             status: 'queued',
             userNote: merged,
+            extractedPayloadJson: updatedPayloadJson,
             telegramChatId:
               options.telegramChatId !== undefined
                 ? options.telegramChatId
@@ -726,23 +929,6 @@ export function createBookmarkRepository(
           .returning()
           .get();
         return updated ?? null;
-      });
-    },
-
-    recoverInterruptedCaptures(nowMs: number): number {
-      return runInImmediateTransaction(() => {
-        const rows = db
-          .update(captures)
-          .set({
-            status: 'queued',
-            workerId: null,
-            leaseExpiresAt: null,
-            updatedAt: nowMs,
-          })
-          .where(inArray(captures.status, ['extracting', 'summarizing']))
-          .returning({ id: captures.id })
-          .all();
-        return rows.length;
       });
     },
 

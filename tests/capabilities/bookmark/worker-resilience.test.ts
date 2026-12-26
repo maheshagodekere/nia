@@ -68,6 +68,10 @@ describe('3-worker Capture pool, crash recovery, stale-lease sweep, retention, a
       statusReplies,
       clock,
       dashboardBaseUrl: 'https://nia.tailnet.ts.net',
+      sleep: async (ms) => {
+        clock.advance(ms);
+      },
+      random: () => 0.5,
     });
 
     return { testDb, clock, repository, telegram, eventBus, worker };

@@ -8,6 +8,7 @@ import {
   type CapabilityCommand,
 } from './capability.js';
 import { systemClock, type Clock } from './clock.js';
+import { createSecretRedactor, type SecretRedactor } from './logger.js';
 
 export const TELEGRAM_LAST_UPDATE_ID_KEY = 'telegram.last_update_id';
 
@@ -280,6 +281,7 @@ export function getTelegramRetryAfterSeconds(error: unknown): number | null {
 export class HttpTelegramApiClient implements TelegramApiClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
+  private readonly redactor: SecretRedactor;
 
   constructor(
     botToken: string,
@@ -288,6 +290,7 @@ export class HttpTelegramApiClient implements TelegramApiClient {
   ) {
     this.baseUrl = `${apiOrigin.replace(/\/+$/, '')}/bot${botToken}`;
     this.fetchFn = fetchFn;
+    this.redactor = createSecretRedactor([botToken]);
   }
 
   private async call<T>(
@@ -295,12 +298,24 @@ export class HttpTelegramApiClient implements TelegramApiClient {
     payload: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const res = await this.fetchFn(`${this.baseUrl}/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.baseUrl}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw error;
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      throw new Error(this.redactor.redactString(rawMessage));
+    }
     const body = (await res.json()) as {
       ok: boolean;
       error_code?: number;
@@ -312,7 +327,7 @@ export class HttpTelegramApiClient implements TelegramApiClient {
       throw new TelegramApiError({
         method,
         status: body.error_code ?? res.status,
-        description: body.description ?? 'unknown error',
+        description: this.redactor.redactString(body.description ?? 'unknown error'),
         retryAfterSeconds: body.parameters?.retry_after,
       });
     }
@@ -678,6 +693,7 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
 
     let processed = 0;
     for (const update of updates) {
+      if (signal?.aborted) break;
       await dispatchUpdate(update);
       processed += 1;
     }
