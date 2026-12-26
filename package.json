@@ -16,6 +16,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
+    "setup": "tsx src/cli/setup.ts",
+    "backup": "tsx src/cli/backup.ts",
+    "restore": "tsx src/cli/restore.ts",
     "start": "node dist/main.js"
   },
   "dependencies": {

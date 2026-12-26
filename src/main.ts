@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { openDatabase, runMigrations } from './db/index.js';
+import { openDatabase } from './db/index.js';
+import { runMigrationsWithPreBackup } from './db/pre-migration-backup.js';
 import { loadConfigOrExit } from './shell/config.js';
 import type { LlmClient } from './shell/llm.js';
 import { createAssistantShell } from './shell/runtime.js';
@@ -26,7 +27,7 @@ function createUnconfiguredProductionLlmClient(): LlmClient {
 async function main(): Promise<void> {
   const config = loadConfigOrExit(process.env);
   const dbHandle = openDatabase(config.databasePath);
-  runMigrations(dbHandle.db);
+  runMigrationsWithPreBackup(dbHandle, { backupDir: config.backupDir });
 
   const staticDir = fs.existsSync(DEFAULT_STATIC_DIR) ? DEFAULT_STATIC_DIR : undefined;
   const telegram = new HttpTelegramApiClient(config.telegramBotToken);
