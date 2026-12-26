@@ -1,5 +1,6 @@
 import type { Clock } from '../../shell/clock.js';
 import type { ShellEventBus } from '../../shell/events.js';
+import { classifyLlmError, type LlmError } from '../../shell/llm.js';
 import type { TelegramStatusReplyFactory } from '../../shell/telegram.js';
 import type { ExtractedContent, UrlExtractor } from './extractor.js';
 import {
@@ -7,8 +8,18 @@ import {
   type BookmarkDto,
   type BookmarkRepository,
 } from './repository.js';
-import type { BookmarkSummarizer } from './summarizer.js';
+import type { BookmarkSummarizer, SummarizeResult } from './summarizer.js';
 import { formatBookmarkCardHtml, formatCaptureStageText } from './telegram-format.js';
+
+export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
+export type RandomFn = () => number;
+
+export const DEFAULT_MAX_TRANSIENT_RETRIES = 3;
+export const DEFAULT_MAX_CORRECTIVE_RETRIES = 1;
+export const DEFAULT_BASE_BACKOFF_MS = 1_000;
+export const DEFAULT_MAX_BACKOFF_MS = 30_000;
+export const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
+export const DEFAULT_STALE_LEASE_SWEEP_INTERVAL_MS = 60_000;
 
 export interface CaptureWorkerOptions {
   readonly repository: BookmarkRepository;
@@ -21,6 +32,14 @@ export interface CaptureWorkerOptions {
   readonly workerId?: string;
   readonly leaseDurationMs?: number;
   readonly pollIntervalMs?: number;
+  readonly staleLeaseSweepIntervalMs?: number;
+  readonly sleep?: SleepFn;
+  readonly random?: RandomFn;
+  readonly maxTransientRetries?: number;
+  readonly maxCorrectiveRetries?: number;
+  readonly baseBackoffMs?: number;
+  readonly maxBackoffMs?: number;
+  readonly maxRetryAfterMs?: number;
 }
 
 export interface CaptureWorker {
@@ -31,14 +50,80 @@ export interface CaptureWorker {
   stop(): Promise<void>;
 }
 
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function computeRetryDelayMs(
+  transientAttempt: number,
+  retryAfterMs: number | undefined,
+  opts: {
+    readonly baseBackoffMs: number;
+    readonly maxBackoffMs: number;
+    readonly maxRetryAfterMs: number;
+    readonly random: RandomFn;
+  },
+): number {
+  const expMs = Math.min(opts.baseBackoffMs * 2 ** (transientAttempt - 1), opts.maxBackoffMs);
+  const clampedRandom = Math.min(Math.max(opts.random(), 0), 1);
+  const jitteredMs = Math.round(expMs * (0.5 + clampedRandom * 0.5));
+  if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    const boundedRetryAfter = Math.min(Math.round(retryAfterMs), opts.maxRetryAfterMs);
+    return Math.max(jitteredMs, boundedRetryAfter);
+  }
+  return jitteredMs;
+}
+
+function formatActionableLlmError(error: LlmError): string {
+  switch (error.code) {
+    case 'llm_rate_limited':
+      return 'Gemini API rate limit exceeded. Tap Retry LLM shortly.';
+    case 'llm_auth_error':
+      return 'Gemini API authentication failed (check GEMINI_API_KEY). Fix credentials and tap Retry LLM.';
+    case 'llm_invalid_output':
+      return 'Gemini returned invalid structured output. Tap Retry LLM to try again.';
+    case 'llm_unavailable':
+      if (/safety|policy filter/i.test(error.message)) {
+        return 'Gemini blocked this content under safety filters. Tap Retry LLM or Dismiss.';
+      }
+      return 'Gemini API is temporarily unavailable. Tap Retry LLM to try again.';
+  }
+}
+
 export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorker {
   const workerId = options.workerId ?? 'capture-worker-1';
   const leaseDurationMs = options.leaseDurationMs ?? DEFAULT_CAPTURE_LEASE_MS;
   const pollIntervalMs = options.pollIntervalMs ?? 500;
+  const staleLeaseSweepIntervalMs =
+    options.staleLeaseSweepIntervalMs ?? DEFAULT_STALE_LEASE_SWEEP_INTERVAL_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const random = options.random ?? Math.random;
+  const maxTransientRetries = options.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES;
+  const maxCorrectiveRetries = options.maxCorrectiveRetries ?? DEFAULT_MAX_CORRECTIVE_RETRIES;
+  const baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+  const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
 
   let running = false;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let staleLeaseTimer: ReturnType<typeof setInterval> | null = null;
   let activeCycle: Promise<void> | null = null;
+  let stopController: AbortController | null = null;
 
   async function updateStatusBubble(
     chatId: number | null,
@@ -67,6 +152,86 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       link_preview_options: { is_disabled: true },
       reply_markup: card.replyMarkup,
     });
+  }
+
+  async function finishStatusBubbleWithFailure(
+    chatId: number | null,
+    statusMessageId: number | null,
+    captureId: number,
+    domain: string | undefined,
+    actionableDetail: string,
+  ): Promise<void> {
+    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
+    await handle.finish(formatCaptureStageText('failed', { domain, detail: actionableDetail }), {
+      link_preview_options: { is_disabled: true },
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: 'Retry LLM', callback_data: `bm:rt:${captureId}` }],
+        ],
+      },
+    });
+  }
+
+  async function summarizeWithRetries(
+    captureId: number,
+    extracted: ExtractedContent,
+    existingTags: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<SummarizeResult> {
+    let transientRetriesUsed = 0;
+    let correctiveRetriesUsed = 0;
+    let correctiveHint: string | undefined;
+
+    while (true) {
+      try {
+        return await options.summarizer.summarize({
+          extracted,
+          existingTags,
+          correctiveHint,
+          signal,
+        });
+      } catch (error) {
+        const llmError = classifyLlmError(error);
+
+        // Fail fast (0 retries) on 401/403 auth, config, safety, or abort errors
+        if (!llmError.retryable) {
+          throw llmError;
+        }
+
+        // Malformed JSON / Zod schema mismatch -> up to 1 corrective retry
+        if (llmError.code === 'llm_invalid_output') {
+          if (correctiveRetriesUsed < maxCorrectiveRetries) {
+            correctiveRetriesUsed += 1;
+            correctiveHint = llmError.message;
+            continue;
+          }
+          throw llmError;
+        }
+
+        // Transient 429 / 5xx / network / 30s timeout -> up to 3 retries with backoff + jitter honoring bounded Retry-After
+        if (transientRetriesUsed < maxTransientRetries) {
+          transientRetriesUsed += 1;
+          const delayMs = computeRetryDelayMs(transientRetriesUsed, llmError.retryAfterMs, {
+            baseBackoffMs,
+            maxBackoffMs,
+            maxRetryAfterMs,
+            random,
+          });
+          const nowMs = options.clock.now();
+          options.repository.renewCaptureLease(
+            captureId,
+            workerId,
+            nowMs + delayMs + leaseDurationMs,
+            nowMs,
+          );
+          await sleep(delayMs, signal);
+          continue;
+        }
+
+        throw llmError;
+      }
+    }
   }
 
   async function runOnce(): Promise<boolean> {
@@ -158,10 +323,12 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
 
     try {
       const existingTags = options.repository.listActiveTagNames(300);
-      const summaryResult = await options.summarizer.summarize({
+      const summaryResult = await summarizeWithRetries(
+        claimed.id,
         extracted,
         existingTags,
-      });
+        stopController?.signal,
+      );
 
       const persistedCanonical = extracted.resolvedCanonicalUrl ?? extracted.canonicalUrl;
       const savedBookmark = options.repository.completeCaptureWithBookmark({
@@ -201,25 +368,33 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
 
       return true;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      // If shutting down while sleeping/calling LLM, leave row in summarizing for clean startup recovery
+      if (stopController?.signal.aborted) {
+        return false;
+      }
+
+      const llmError = classifyLlmError(error);
+      const actionableDetail = formatActionableLlmError(llmError);
       options.repository.markCaptureFailed(
         claimed.id,
-        'llm_unavailable',
-        message,
+        llmError.code,
+        `${actionableDetail} (${llmError.message})`,
         options.clock.now(),
       );
 
-      await updateStatusBubble(
+      await finishStatusBubbleWithFailure(
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
-        formatCaptureStageText('failed', { domain, detail: 'LLM summarization failed. Retry later.' }),
+        claimed.id,
+        domain,
+        actionableDetail,
       );
 
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'failed',
         canonicalUrl: claimed.canonicalUrl,
-        errorCode: 'llm_unavailable',
+        errorCode: llmError.code,
       });
 
       return true;
@@ -257,18 +432,35 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     start() {
       if (running) return;
       running = true;
+      stopController = new AbortController();
+      // Startup crash recovery: reset interrupted extracting/summarizing -> queued preserving checkpoint & status message ID (ADR-0007)
+      options.repository.recoverInterruptedCaptures(options.clock.now());
       triggerBackgroundPump();
       timer = setInterval(() => {
         triggerBackgroundPump();
       }, pollIntervalMs);
+      if (staleLeaseSweepIntervalMs > 0) {
+        staleLeaseTimer = setInterval(() => {
+          const recovered = options.repository.recoverStaleLeases(options.clock.now());
+          if (recovered > 0) {
+            triggerBackgroundPump();
+          }
+        }, staleLeaseSweepIntervalMs);
+      }
     },
     async stop() {
       running = false;
+      stopController?.abort();
       if (timer) {
         clearInterval(timer);
         timer = null;
       }
+      if (staleLeaseTimer) {
+        clearInterval(staleLeaseTimer);
+        staleLeaseTimer = null;
+      }
       await activeCycle;
+      stopController = null;
     },
   };
 }

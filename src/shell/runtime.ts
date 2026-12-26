@@ -6,6 +6,7 @@ import {
   createBookmarkCapability,
   type BookmarkCapabilityInstance,
 } from '../capabilities/bookmark/index.js';
+import type { RandomFn, SleepFn } from '../capabilities/bookmark/worker.js';
 import type { NiaDatabase } from '../db/index.js';
 import type { ShellAuthOptions } from './auth.js';
 import type { Capability } from './capability.js';
@@ -46,6 +47,9 @@ export interface AssistantShellRuntimeOptions {
   readonly cleanupHooks?: readonly ShutdownCleanupHook[];
   readonly stopHttpServer?: () => Promise<void> | void;
   readonly closeDatabase?: () => void;
+  /** Injectable sleep/random ports for deterministic backoff testing without real sleeps. */
+  readonly sleep?: SleepFn;
+  readonly random?: RandomFn;
   /** Disable background intervals when driven deterministically via pollOnce/drainCaptures in tests. */
   readonly autoStartWorkers?: boolean;
   /** Optional additional Capabilities registered statically after Bookmark. */
@@ -91,6 +95,8 @@ export function createAssistantShell(
     platformAdapters: options.platformAdapters,
     dashboardBaseUrl: options.dashboardBaseUrl,
     autoStartWorker: options.autoStartWorkers,
+    sleep: options.sleep,
+    random: options.random,
   });
 
   const capabilities: readonly Capability[] = [
