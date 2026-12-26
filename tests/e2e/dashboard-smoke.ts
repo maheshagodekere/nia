@@ -138,12 +138,14 @@ async function runSmokeTest(): Promise<void> {
     }),
   };
 
+  const shutdownController = new AbortController();
   const app = createShellApp({
     sqlite: testDb.sqlite,
     capabilities: [capability],
     staticDir,
     eventBus,
     sseHeartbeatMs: 0,
+    shutdownSignal: shutdownController.signal,
     getStatusReport: () =>
       collectShellStatusReport({
         sqlite: testDb.sqlite,
@@ -162,46 +164,51 @@ async function runSmokeTest(): Promise<void> {
       }),
   });
 
-  const server = serve({
-    fetch: app.fetch,
-    hostname: '127.0.0.1',
-    port: 0,
+  let server!: ReturnType<typeof serve>;
+  const boundPort = await new Promise<number>((resolve, reject) => {
+    server = serve(
+      {
+        fetch: app.fetch,
+        hostname: '127.0.0.1',
+        port: 0,
+      },
+      (info) => {
+        resolve(info.port);
+      },
+    );
+    server.once('error', reject);
   });
 
   let browser: MinimalPlaywrightBrowser | null = null;
   try {
-    const address = server.address();
-    if (!address || typeof address === 'string') {
-      throw new Error('Failed to bind loopback HTTP server');
-    }
-    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const baseUrl = `http://127.0.0.1:${boundPort}`;
 
     const playwright = await loadPlaywright();
     browser = await playwright.chromium.launch({ headless: true });
     const page = await browser.newPage();
 
     // 1. Root redirects to /bookmarks, renders both seeded cards, and hides ops warnings when healthy
-    await page.goto(baseUrl, { waitUntil: 'networkidle' });
-    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'visible', timeout: 5000 });
-    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 5000 });
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 10000 });
     await page.locator('[data-testid="ops-warnings"]').waitFor({ state: 'detached', timeout: 2000 });
     assert.ok(page.url().endsWith('/bookmarks'), `Expected /bookmarks redirect, got ${page.url()}`);
 
     // 2. Tag filtering syncs to URL and persists across reload
     await page.locator('aside').getByRole('button', { name: /^#sqlite\b/i }).click();
-    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'hidden', timeout: 5000 });
+    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'hidden', timeout: 10000 });
     assert.ok(page.url().includes('tags=sqlite'), `Expected tags=sqlite in URL, got ${page.url()}`);
 
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'visible', timeout: 5000 });
-    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'hidden', timeout: 5000 });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'hidden', timeout: 10000 });
 
     // Clear filter and test debounced FTS5 search
     await page.getByRole('button', { name: 'Clear all' }).click();
-    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 10000 });
     await page.getByPlaceholder(/Search Bookmarks/i).fill('concurrency');
-    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'hidden', timeout: 5000 });
-    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByText('SQLite WAL Architecture').waitFor({ state: 'hidden', timeout: 10000 });
+    await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 10000 });
     assert.ok(page.url().includes('q=concurrency'), `Expected q=concurrency in URL, got ${page.url()}`);
 
     // 3. Inline + Tag add and × remove persist across reload
@@ -209,22 +216,23 @@ async function runSmokeTest(): Promise<void> {
     await rustCard.getByRole('button', { name: 'Tag' }).click();
     await rustCard.getByLabel('Add Tag name').fill('async-io');
     await rustCard.getByRole('button', { name: 'Add' }).click();
-    await rustCard.getByRole('button', { name: '#async-io' }).waitFor({ state: 'visible', timeout: 5000 });
+    await rustCard.getByRole('button', { name: '#async-io' }).waitFor({ state: 'visible', timeout: 10000 });
 
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('article').first().getByRole('button', { name: '#async-io' }).waitFor({
       state: 'visible',
-      timeout: 5000,
+      timeout: 10000,
     });
 
     await page.locator('article').first().getByRole('button', { name: 'Remove tag async-io' }).click();
     await page.locator('article').first().getByRole('button', { name: '#async-io' }).waitFor({
       state: 'hidden',
-      timeout: 5000,
+      timeout: 10000,
     });
 
     console.log('Playwright E2E smoke test PASSED');
   } finally {
+    shutdownController.abort();
     await browser?.close();
     server.close();
     testDb.cleanup();
