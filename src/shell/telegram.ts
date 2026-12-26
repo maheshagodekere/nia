@@ -2,10 +2,32 @@ import type Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import type { NiaDatabase } from '../db/index.js';
 import { shellState } from '../db/schema.js';
-import type { Capability, CapabilityCommand } from './capability.js';
+import {
+  validateCapabilities,
+  type Capability,
+  type CapabilityCommand,
+} from './capability.js';
 import { systemClock, type Clock } from './clock.js';
 
 export const TELEGRAM_LAST_UPDATE_ID_KEY = 'telegram.last_update_id';
+
+export interface TelegramLogger {
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+
+export const defaultTelegramLogger: TelegramLogger = {
+  info(message, meta) {
+    console.info(meta ? `${message} ${JSON.stringify(meta)}` : message);
+  },
+  warn(message, meta) {
+    console.warn(meta ? `${message} ${JSON.stringify(meta)}` : message);
+  },
+  error(message, meta) {
+    console.error(meta ? `${message} ${JSON.stringify(meta)}` : message);
+  },
+};
 
 export interface TelegramUser {
   readonly id: number;
@@ -145,6 +167,8 @@ export interface TelegramStatusReplyFactory {
 
 export interface TelegramDispatchContext {
   readonly telegram: TelegramApiClient;
+  /** Optional Tier 2 client for final/duplicate cards when outbound pacing is active. */
+  readonly finalCardTelegram?: TelegramApiClient;
   readonly statusReplies: TelegramStatusReplyFactory;
   readonly dashboardBaseUrl?: string;
   readonly clock: Clock;
@@ -214,11 +238,56 @@ export function createTelegramStatusReplyFactory(
   };
 }
 
+export class TelegramApiError extends Error {
+  readonly method: string;
+  readonly status: number;
+  readonly description: string;
+  readonly retryAfterSeconds?: number;
+
+  constructor(options: {
+    readonly method: string;
+    readonly status: number;
+    readonly description: string;
+    readonly retryAfterSeconds?: number;
+  }) {
+    super(`Telegram API ${options.method} failed (${options.status}): ${options.description}`);
+    this.name = 'TelegramApiError';
+    this.method = options.method;
+    this.status = options.status;
+    this.description = options.description;
+    this.retryAfterSeconds = options.retryAfterSeconds;
+  }
+}
+
+export function isTelegramNotModifiedError(error: unknown): boolean {
+  if (error instanceof TelegramApiError) {
+    return (
+      error.status === 400 &&
+      error.description.toLowerCase().includes('message is not modified')
+    );
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return message.toLowerCase().includes('message is not modified');
+}
+
+export function getTelegramRetryAfterSeconds(error: unknown): number | null {
+  if (error instanceof TelegramApiError && error.status === 429) {
+    return error.retryAfterSeconds ?? 1;
+  }
+  return null;
+}
+
 export class HttpTelegramApiClient implements TelegramApiClient {
   private readonly baseUrl: string;
+  private readonly fetchFn: typeof fetch;
 
-  constructor(botToken: string, apiOrigin = 'https://api.telegram.org') {
+  constructor(
+    botToken: string,
+    apiOrigin = 'https://api.telegram.org',
+    fetchFn: typeof fetch = fetch,
+  ) {
     this.baseUrl = `${apiOrigin.replace(/\/+$/, '')}/bot${botToken}`;
+    this.fetchFn = fetchFn;
   }
 
   private async call<T>(
@@ -226,17 +295,26 @@ export class HttpTelegramApiClient implements TelegramApiClient {
     payload: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const res = await fetch(`${this.baseUrl}/${method}`, {
+    const res = await this.fetchFn(`${this.baseUrl}/${method}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
       signal,
     });
-    const body = (await res.json()) as { ok: boolean; result?: T; description?: string };
+    const body = (await res.json()) as {
+      ok: boolean;
+      error_code?: number;
+      result?: T;
+      description?: string;
+      parameters?: { retry_after?: number };
+    };
     if (!res.ok || !body.ok) {
-      throw new Error(
-        `Telegram API ${method} failed (${res.status}): ${body.description ?? 'unknown error'}`,
-      );
+      throw new TelegramApiError({
+        method,
+        status: body.error_code ?? res.status,
+        description: body.description ?? 'unknown error',
+        retryAfterSeconds: body.parameters?.retry_after,
+      });
     }
     return body.result as T;
   }
@@ -286,10 +364,14 @@ export interface TelegramPollerOptions {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
   readonly telegram: TelegramApiClient;
+  readonly finalCardTelegram?: TelegramApiClient;
+  readonly statusReplies?: TelegramStatusReplyFactory;
   readonly capabilities: readonly Capability[];
   readonly allowedUserId: number;
   readonly dashboardBaseUrl?: string;
   readonly clock?: Clock;
+  readonly logger?: TelegramLogger;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly pollTimeoutSeconds?: number;
 }
 
@@ -298,6 +380,21 @@ export interface TelegramPoller {
   start(): Promise<void>;
   stop(): Promise<void>;
   getLastUpdateId(): number | null;
+}
+
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function parseSlashCommand(text: string): { command: string; args: string } | null {
@@ -312,8 +409,13 @@ function parseSlashCommand(text: string): { command: string; args: string } | nu
 }
 
 export function createTelegramPoller(options: TelegramPollerOptions): TelegramPoller {
+  validateCapabilities(options.capabilities);
+
   const clock = options.clock ?? systemClock;
-  const statusReplies = createTelegramStatusReplyFactory(options.telegram);
+  const logger = options.logger ?? defaultTelegramLogger;
+  const sleep = options.sleep ?? defaultAbortableSleep;
+  const statusReplies =
+    options.statusReplies ?? createTelegramStatusReplyFactory(options.telegram);
   const pollTimeoutSeconds = options.pollTimeoutSeconds ?? 30;
 
   let running = false;
@@ -365,10 +467,32 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
     }
     if (update.callback_query) {
       const chat = update.callback_query.message?.chat;
-      if (chat && chat.type !== 'private') return false;
+      if (!chat || chat.type !== 'private') return false;
       return update.callback_query.from.id === options.allowedUserId;
     }
     return false;
+  }
+
+  function logUnauthorizedUpdate(update: TelegramUpdate): void {
+    if (update.message) {
+      logger.warn('Ignored unauthorized Telegram message', {
+        updateId: update.update_id,
+        chatId: update.message.chat.id,
+        chatType: update.message.chat.type,
+        fromId: update.message.from?.id ?? null,
+      });
+    } else if (update.callback_query) {
+      logger.warn('Ignored unauthorized Telegram callback_query', {
+        updateId: update.update_id,
+        chatId: update.callback_query.message?.chat.id ?? null,
+        chatType: update.callback_query.message?.chat.type ?? null,
+        fromId: update.callback_query.from.id,
+      });
+    } else {
+      logger.warn('Ignored unsupported Telegram update', {
+        updateId: update.update_id,
+      });
+    }
   }
 
   function buildHelpText(): string {
@@ -389,19 +513,42 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
         }
       }
     }
-    lines.push('', 'Send any http(s) URL (with an optional note) to save a Bookmark.');
+    lines.push(
+      '',
+      'Send any http(s) URL (with an optional note) to save a Bookmark, or send #tag to recall by Tag.',
+    );
     return lines.join('\n');
   }
 
   async function dispatchUpdate(update: TelegramUpdate): Promise<void> {
     if (!isAuthorizedUpdate(update)) {
+      logUnauthorizedUpdate(update);
       commitOffsetOnly(update.update_id);
       return;
     }
 
     let offsetCommitted = false;
+    let callbackAnswered = false;
+
+    const trackedTelegram: TelegramApiClient = update.callback_query
+      ? {
+          deleteWebhook: (p) => options.telegram.deleteWebhook(p),
+          getUpdates: (p, s) => options.telegram.getUpdates(p, s),
+          sendMessage: (p) => options.telegram.sendMessage(p),
+          editMessageText: (p) => options.telegram.editMessageText(p),
+          answerCallbackQuery: async (p) => {
+            if (p.callback_query_id === update.callback_query?.id) {
+              callbackAnswered = true;
+            }
+            return options.telegram.answerCallbackQuery(p);
+          },
+          setMyCommands: (c) => options.telegram.setMyCommands(c),
+        }
+      : options.telegram;
+
     const ctx: TelegramDispatchContext = {
-      telegram: options.telegram,
+      telegram: trackedTelegram,
+      finalCardTelegram: options.finalCardTelegram ?? options.telegram,
       statusReplies,
       dashboardBaseUrl: options.dashboardBaseUrl,
       clock,
@@ -424,12 +571,16 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
           cap.telegram?.callbackPrefix &&
           data.startsWith(cap.telegram.callbackPrefix),
       );
-      if (target?.telegram?.handleCallback) {
-        await target.telegram.handleCallback(data, update, ctx);
-      } else {
-        await options.telegram.answerCallbackQuery({
-          callback_query_id: update.callback_query.id,
-        });
+      try {
+        if (target?.telegram?.handleCallback) {
+          await target.telegram.handleCallback(data, update, ctx);
+        }
+      } finally {
+        if (!callbackAnswered) {
+          await options.telegram.answerCallbackQuery({
+            callback_query_id: update.callback_query.id,
+          });
+        }
       }
       if (!offsetCommitted) {
         commitOffsetOnly(update.update_id);
@@ -508,7 +659,7 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
     commitOffsetOnly(update.update_id);
     await options.telegram.sendMessage({
       chat_id: message.chat.id,
-      text: 'Send a URL to save a Bookmark, or use /help to see available commands.',
+      text: 'Send any http(s) URL to save a Bookmark, send #tag to browse a Tag, or use /help to see available commands.',
       link_preview_options: { is_disabled: true },
     });
   }
@@ -552,12 +703,32 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
       loopController = new AbortController();
       const signal = loopController.signal;
       loopPromise = (async () => {
+        let conflictStreak = 0;
         while (running && !signal.aborted) {
           try {
             await pollOnce(signal);
-          } catch {
+            conflictStreak = 0;
+          } catch (error) {
             if (signal.aborted || !running) break;
-            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            if (error instanceof TelegramApiError && error.status === 409) {
+              conflictStreak += 1;
+              const backoffMs = Math.min(30_000, 5_000 * 2 ** (conflictStreak - 1));
+              logger.error(
+                'Telegram getUpdates 409 Conflict — another bot poller or webhook is active; backing off',
+                {
+                  status: 409,
+                  description: error.description,
+                  conflictStreak,
+                  backoffMs,
+                },
+              );
+              await sleep(backoffMs, signal);
+            } else {
+              logger.warn('Telegram getUpdates transient error; retrying after backoff', {
+                error: error instanceof Error ? error.message : String(error),
+              });
+              await sleep(1_000, signal);
+            }
           }
         }
       })();

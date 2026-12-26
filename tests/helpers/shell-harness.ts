@@ -15,11 +15,13 @@ import {
   createAssistantShell,
   type AssistantShellRuntime,
 } from '../../src/shell/runtime.js';
+import type { TelegramPacerOptions } from '../../src/shell/telegram-pacer.js';
 import type {
   TelegramAnswerCallbackQueryParams,
   TelegramApiClient,
   TelegramEditMessageTextParams,
   TelegramGetUpdatesParams,
+  TelegramLogger,
   TelegramMessage,
   TelegramMessageEntity,
   TelegramSendMessageParams,
@@ -81,7 +83,7 @@ export class FakeTelegramApiClient implements TelegramApiClient {
     return true;
   }
 
-  async getUpdates(params: TelegramGetUpdatesParams): Promise<TelegramUpdate[]> {
+  async getUpdates(params: TelegramGetUpdatesParams, _signal?: AbortSignal): Promise<TelegramUpdate[]> {
     this.getUpdatesCalls.push(params);
     const minId = params.offset ?? -Infinity;
     // Mirror Telegram Bot API: acknowledge updates with update_id < offset and return >= offset
@@ -134,6 +136,8 @@ export interface ShellTestHarnessOptions {
   readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
   readonly extraCapabilities?: readonly Capability[];
   readonly staticDir?: string;
+  readonly telegramPacer?: Omit<TelegramPacerOptions, 'telegram'> | false;
+  readonly telegramLogger?: TelegramLogger;
 }
 
 export interface ShellTestHarness {
@@ -205,6 +209,8 @@ export function createShellTestHarness(
     staticDir: options.staticDir,
     sseHeartbeatMs: 0,
     autoStartWorkers: false,
+    telegramPacer: options.telegramPacer ?? false,
+    telegramLogger: options.telegramLogger,
   });
 
   let cleaned = false;

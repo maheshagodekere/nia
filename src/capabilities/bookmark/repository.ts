@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import { syncBookmarksFts } from '../../db/fts.js';
 import type { NiaDatabase } from '../../db/index.js';
 import {
@@ -16,8 +16,10 @@ import type {
   CompletenessReason,
   ExtractionCompleteness,
 } from './completeness.js';
+import { MAX_BOOKMARK_TAGS } from './tags.js';
 
 export const DEFAULT_CAPTURE_LEASE_MS = 120_000;
+export const DEFAULT_CAPTURE_RETENTION_DAYS = 30;
 
 export interface BookmarkTagDto {
   readonly id: number;
@@ -97,6 +99,29 @@ export interface CompleteCaptureWithExistingBookmarkInput {
   readonly nowMs: number;
 }
 
+export interface RequeueFailedCaptureOptions {
+  readonly additionalUserNote?: string | null;
+  readonly telegramChatId?: number | null;
+  readonly telegramMessageId?: number | null;
+  readonly telegramStatusMessageId?: number | null;
+  readonly nowMs: number;
+}
+
+export interface UpgradeBookmarkFromReextractInput {
+  readonly captureId: number;
+  readonly targetBookmarkId: number;
+  readonly resolvedUrl: string | null;
+  readonly title: string;
+  readonly summary: string;
+  readonly author: string | null;
+  readonly publishedAt: number | null;
+  readonly completeness: ExtractionCompleteness;
+  readonly completenessReason: CompletenessReason;
+  readonly extractorUsed: string;
+  readonly newTags: readonly string[];
+  readonly nowMs: number;
+}
+
 export interface BookmarkRepository {
   enqueueCapture(input: EnqueueCaptureInput): CaptureRow;
   getCaptureById(id: number): CaptureRow | null;
@@ -120,6 +145,21 @@ export interface BookmarkRepository {
   listActiveTagNames(limit?: number): string[];
   listBookmarks(options?: { readonly limit?: number }): ListBookmarksResult;
   getCounts(): { readonly bookmarkCount: number; readonly queuedCaptures: number; readonly failedCaptures: number };
+  // Capture queue lifecycle, dedup, recovery, sweeping, and Re-extract helpers (Ticket #22)
+  findCaptureByReplayKey(chatId: number, messageId: number, canonicalUrl: string): CaptureRow | null;
+  findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
+  mergeActiveCaptureUserNote(
+    captureId: number,
+    additionalUserNote: string | null,
+    nowMs: number,
+  ): { capture: CaptureRow | null; added: boolean };
+  requeueFailedCapture(captureId: number, options: RequeueFailedCaptureOptions): CaptureRow | null;
+  recoverInterruptedCaptures(nowMs: number): number;
+  sweepStaleLeases(nowMs: number): number;
+  pruneExpiredCaptures(nowMs: number, retentionDays?: number): number;
+  markCaptureDismissed(captureId: number, nowMs: number): void;
+  completeCaptureNoChange(captureId: number, targetBookmarkId: number | null, nowMs: number): void;
+  upgradeBookmarkFromReextract(input: UpgradeBookmarkFromReextractInput): BookmarkDto | null;
 }
 
 function mergeDistinctUserNote(
@@ -587,6 +627,286 @@ export function createBookmarkRepository(
         queuedCaptures: Number(queuedRow?.count ?? 0),
         failedCaptures: Number(failedRow?.count ?? 0),
       };
+    },
+
+    findCaptureByReplayKey(
+      chatId: number,
+      messageId: number,
+      canonicalUrl: string,
+    ): CaptureRow | null {
+      return (
+        db
+          .select()
+          .from(captures)
+          .where(
+            and(
+              eq(captures.telegramChatId, chatId),
+              eq(captures.telegramMessageId, messageId),
+              eq(captures.canonicalUrl, canonicalUrl),
+            ),
+          )
+          .get() ?? null
+      );
+    },
+
+    findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null {
+      return (
+        db
+          .select()
+          .from(captures)
+          .where(
+            and(eq(captures.canonicalUrl, canonicalUrl), eq(captures.status, 'failed')),
+          )
+          .orderBy(desc(captures.updatedAt), desc(captures.id))
+          .limit(1)
+          .get() ?? null
+      );
+    },
+
+    mergeActiveCaptureUserNote(
+      captureId: number,
+      additionalUserNote: string | null,
+      nowMs: number,
+    ): { capture: CaptureRow | null; added: boolean } {
+      return runInImmediateTransaction(() => {
+        const existing = db.select().from(captures).where(eq(captures.id, captureId)).get();
+        if (!existing) return { capture: null, added: false };
+        const { merged, added } = mergeDistinctUserNote(existing.userNote, additionalUserNote);
+        if (!added) {
+          return { capture: existing, added: false };
+        }
+        const updated = db
+          .update(captures)
+          .set({ userNote: merged, updatedAt: nowMs })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+        return { capture: updated ?? existing, added: true };
+      });
+    },
+
+    requeueFailedCapture(
+      captureId: number,
+      options: RequeueFailedCaptureOptions,
+    ): CaptureRow | null {
+      return runInImmediateTransaction(() => {
+        const existing = db.select().from(captures).where(eq(captures.id, captureId)).get();
+        if (!existing || existing.status !== 'failed') {
+          return null;
+        }
+        const { merged } = mergeDistinctUserNote(
+          existing.userNote,
+          options.additionalUserNote ?? null,
+        );
+        const updated = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            userNote: merged,
+            telegramChatId:
+              options.telegramChatId !== undefined
+                ? options.telegramChatId
+                : existing.telegramChatId,
+            telegramMessageId:
+              options.telegramMessageId !== undefined
+                ? options.telegramMessageId
+                : existing.telegramMessageId,
+            telegramStatusMessageId:
+              options.telegramStatusMessageId !== undefined
+                ? options.telegramStatusMessageId
+                : existing.telegramStatusMessageId,
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: options.nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+        return updated ?? null;
+      });
+    },
+
+    recoverInterruptedCaptures(nowMs: number): number {
+      return runInImmediateTransaction(() => {
+        const rows = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            workerId: null,
+            leaseExpiresAt: null,
+            updatedAt: nowMs,
+          })
+          .where(inArray(captures.status, ['extracting', 'summarizing']))
+          .returning({ id: captures.id })
+          .all();
+        return rows.length;
+      });
+    },
+
+    sweepStaleLeases(nowMs: number): number {
+      return runInImmediateTransaction(() => {
+        const rows = db
+          .update(captures)
+          .set({
+            status: 'queued',
+            workerId: null,
+            leaseExpiresAt: null,
+            updatedAt: nowMs,
+          })
+          .where(
+            and(
+              inArray(captures.status, ['extracting', 'summarizing']),
+              isNotNull(captures.leaseExpiresAt),
+              lte(captures.leaseExpiresAt, nowMs),
+            ),
+          )
+          .returning({ id: captures.id })
+          .all();
+        return rows.length;
+      });
+    },
+
+    pruneExpiredCaptures(
+      nowMs: number,
+      retentionDays: number = DEFAULT_CAPTURE_RETENTION_DAYS,
+    ): number {
+      return runInImmediateTransaction(() => {
+        const cutoffMs = nowMs - retentionDays * 86_400_000;
+        const rows = db
+          .delete(captures)
+          .where(
+            and(
+              inArray(captures.status, ['completed', 'dismissed']),
+              sql`COALESCE(${captures.completedAt}, ${captures.updatedAt}) <= ${cutoffMs}`,
+            ),
+          )
+          .returning({ id: captures.id })
+          .all();
+        return rows.length;
+      });
+    },
+
+    markCaptureDismissed(captureId: number, nowMs: number): void {
+      runInImmediateTransaction(() => {
+        db.update(captures)
+          .set({
+            status: 'dismissed',
+            workerId: null,
+            leaseExpiresAt: null,
+            extractedPayloadJson: null,
+            updatedAt: nowMs,
+            completedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .run();
+      });
+    },
+
+    completeCaptureNoChange(
+      captureId: number,
+      targetBookmarkId: number | null,
+      nowMs: number,
+    ): void {
+      runInImmediateTransaction(() => {
+        db.update(captures)
+          .set({
+            status: 'completed',
+            targetBookmarkId,
+            workerId: null,
+            leaseExpiresAt: null,
+            extractedPayloadJson: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: nowMs,
+            completedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .run();
+      });
+    },
+
+    upgradeBookmarkFromReextract(input: UpgradeBookmarkFromReextractInput): BookmarkDto | null {
+      return runInImmediateTransaction(() => {
+        const existing = getBookmarkByIdInternal(input.targetBookmarkId);
+        if (!existing) {
+          db.update(captures)
+            .set({
+              status: 'dismissed',
+              workerId: null,
+              leaseExpiresAt: null,
+              extractedPayloadJson: null,
+              updatedAt: input.nowMs,
+              completedAt: input.nowMs,
+            })
+            .where(eq(captures.id, input.captureId))
+            .run();
+          return null;
+        }
+
+        // Preserve userNote verbatim; update extracted metadata & summary
+        db.update(bookmarks)
+          .set({
+            resolvedUrl: input.resolvedUrl,
+            title: input.title,
+            summary: input.summary,
+            author: input.author,
+            publishedAt: input.publishedAt,
+            completeness: input.completeness,
+            completenessReason: input.completenessReason,
+            extractorUsed: input.extractorUsed,
+            updatedAt: input.nowMs,
+          })
+          .where(eq(bookmarks.id, existing.id))
+          .run();
+
+        // Retain existing Tags first, unioning new Tags up to MAX_BOOKMARK_TAGS (ADR-0007)
+        const existingTagNames = existing.tags.map((t) => t.name);
+        const existingSet = new Set(existingTagNames);
+        const slotsLeft = Math.max(0, MAX_BOOKMARK_TAGS - existingTagNames.length);
+        const tagsToAdd = input.newTags
+          .filter((name) => !existingSet.has(name))
+          .slice(0, slotsLeft);
+
+        for (const tagName of tagsToAdd) {
+          db.insert(tags)
+            .values({ name: tagName, createdAt: input.nowMs })
+            .onConflictDoNothing({ target: tags.name })
+            .run();
+          const tagRow = db.select().from(tags).where(eq(tags.name, tagName)).get();
+          if (tagRow) {
+            db.insert(bookmarkTags)
+              .values({
+                bookmarkId: existing.id,
+                tagId: tagRow.id,
+                createdAt: input.nowMs,
+              })
+              .onConflictDoNothing()
+              .run();
+          }
+        }
+
+        syncBookmarksFts(db, [existing.id]);
+
+        db.update(captures)
+          .set({
+            status: 'completed',
+            targetBookmarkId: existing.id,
+            workerId: null,
+            leaseExpiresAt: null,
+            extractedPayloadJson: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: input.nowMs,
+            completedAt: input.nowMs,
+          })
+          .where(eq(captures.id, input.captureId))
+          .run();
+
+        return getBookmarkByIdInternal(existing.id);
+      });
     },
   };
 }
