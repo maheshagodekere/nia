@@ -45,12 +45,14 @@ export interface CapabilityTelegramSurface {
 export interface CapabilityOpsAlert {
   readonly key: string;
   readonly severity: 'warning' | 'critical';
+  readonly title?: string;
   readonly message: string;
 }
 
 export interface CapabilityStatus {
   readonly ok: boolean;
   readonly summary?: string;
+  readonly detailLines?: readonly string[];
   readonly metrics?: Record<string, unknown>;
   readonly alerts?: readonly CapabilityOpsAlert[];
 }
@@ -60,7 +62,7 @@ export interface Capability {
   readonly telegram?: CapabilityTelegramSurface;
   readonly router?: Hono;
   start?(): Promise<void> | void;
-  stop?(): Promise<void> | void;
+  stop?(forceAbortSignal?: AbortSignal): Promise<void> | void;
   getStatus?(): Promise<CapabilityStatus> | CapabilityStatus;
 }
 

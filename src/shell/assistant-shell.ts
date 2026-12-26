@@ -1,15 +1,8 @@
 import type Database from 'better-sqlite3';
 import type { Hono, MiddlewareHandler } from 'hono';
-import type { BookmarkPlatform } from '../capabilities/bookmark/completeness.js';
-import type { ExtractionPorts, PlatformExtractorAdapter } from '../capabilities/bookmark/extractor.js';
-import {
-  createBookmarkCapability,
-  type BookmarkCapabilityInstance,
-} from '../capabilities/bookmark/index.js';
-import type { RandomFn, SleepFn } from '../capabilities/bookmark/worker.js';
 import type { NiaDatabase } from '../db/index.js';
 import type { ShellAuthOptions } from './auth.js';
-import type { Capability } from './capability.js';
+import type { Capability, CapabilityOpsAlert } from './capability.js';
 import { systemClock, type Clock } from './clock.js';
 import { createShellEventBus, type ShellEventBus } from './events.js';
 import { createShellApp } from './http.js';
@@ -41,8 +34,8 @@ import {
   createTelegramPoller,
   createTelegramStatusReplyFactory,
   type TelegramApiClient,
-  type TelegramLogger,
   type TelegramPoller,
+  type TelegramStatusReplyFactory,
 } from './telegram.js';
 
 export interface AssistantShellOpsOptions {
@@ -58,46 +51,60 @@ export interface AssistantShellOpsOptions {
   readonly pingFetch?: HealthcheckPingFetch;
 }
 
-export interface AssistantShellRuntimeOptions {
+/**
+ * Shared Assistant Shell infrastructure provided to statically registered Capabilities
+ * at composition-root assembly time (ADR-0003).
+ */
+export interface AssistantShellCapabilityContext {
+  readonly db: NiaDatabase;
+  readonly sqlite: Database.Database;
+  readonly llm: LlmClient;
+  readonly eventBus: ShellEventBus;
+  readonly telegram: TelegramApiClient;
+  readonly finalCardTelegram: TelegramApiClient;
+  readonly statusReplies: TelegramStatusReplyFactory;
+  readonly clock: Clock;
+  readonly logger: ShellLogger;
+  readonly dashboardBaseUrl?: string;
+  readonly recordOpsAlert: (alert: CapabilityOpsAlert) => void;
+}
+
+export type CapabilitiesProvider =
+  | readonly Capability[]
+  | ((context: AssistantShellCapabilityContext) => readonly Capability[]);
+
+export interface AssistantShellOptions {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
   readonly allowedTelegramUserId: number;
   readonly telegram: TelegramApiClient;
   readonly llm: LlmClient;
+  /** Statically registered Capabilities assembled by the composition root (`src/main.ts`). */
+  readonly capabilities: CapabilitiesProvider;
   readonly dashboardBaseUrl?: string;
   readonly clock?: Clock;
-  readonly extractionPorts?: Partial<ExtractionPorts>;
-  readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
   readonly staticDir?: string;
   readonly sseHeartbeatMs?: number;
   readonly auth?: ShellAuthOptions;
   readonly authMiddleware?: MiddlewareHandler;
   readonly logger?: ShellLogger;
   readonly drainTimeoutMs?: number;
-  readonly closeBrowser?: () => Promise<void> | void;
   readonly cleanupHooks?: readonly ShutdownCleanupHook[];
   readonly stopHttpServer?: () => Promise<void> | void;
   readonly closeDatabase?: () => void;
-  /** Injectable sleep/random ports for deterministic backoff testing without real sleeps. */
-  readonly sleep?: SleepFn;
-  readonly random?: RandomFn;
-  /** Disable background intervals when driven deterministically via pollOnce/drainCaptures in tests. */
-  readonly autoStartWorkers?: boolean;
+  /** Disable background ops timers when driven deterministically in tests. */
+  readonly autoStartOpsMonitor?: boolean;
   /** Configure Telegram outbound pacer (defaults to 1 req/s burst-3 + 1s coalescing; pass false to disable in deterministic unit tests). */
   readonly telegramPacer?: Omit<TelegramPacerOptions, 'telegram'> | false;
-  readonly telegramLogger?: TelegramLogger;
-  /** Optional additional Capabilities registered statically after Bookmark. */
-  readonly extraCapabilities?: readonly Capability[];
-  /** Operational health & alerting options (Ticket #26). */
+  /** Operational health & alerting options. */
   readonly ops?: AssistantShellOpsOptions;
 }
 
-export interface AssistantShellRuntime {
+export interface AssistantShell {
   readonly app: Hono;
   readonly eventBus: ShellEventBus;
   readonly logger: ShellLogger;
   readonly capabilities: readonly Capability[];
-  readonly bookmarkCapability: BookmarkCapabilityInstance;
   readonly telegramPoller: TelegramPoller;
   readonly telegramPacer?: TelegramPacer;
   readonly opsMonitor: OpsMonitor;
@@ -105,19 +112,16 @@ export interface AssistantShellRuntime {
   registerCleanupHook(name: string, run: () => Promise<void> | void): () => void;
   getStatusReport(): Promise<ShellStatusReport>;
   pollOnce(signal?: AbortSignal): Promise<number>;
-  drainCaptures(): Promise<number>;
   start(): Promise<void>;
   stop(reason?: string): Promise<ShutdownReport>;
 }
 
 /**
- * Assistant Shell composition root (ADR-0003): statically registers `[bookmarkCapability]`
- * and wires shared SQLite, EventBus, structured logger, Tailscale/CSRF auth, Telegram poller/router,
- * Hono HTTP/SSE server, and graceful shutdown coordinator.
+ * Capability-agnostic Assistant Shell (ADR-0003): hosts statically registered Capabilities
+ * and owns shared SQLite lifecycle, EventBus, secret-redacted JSON logger, Tailscale/CSRF auth,
+ * Telegram poller/router, Hono HTTP/SSE server, ops monitor, and graceful shutdown coordinator.
  */
-export function createAssistantShell(
-  options: AssistantShellRuntimeOptions,
-): AssistantShellRuntime {
+export function createAssistantShell(options: AssistantShellOptions): AssistantShell {
   const clock = options.clock ?? systemClock;
   const startedAt = clock.now();
   const eventBus = createShellEventBus();
@@ -187,29 +191,26 @@ export function createAssistantShell(
 
   const monitoredLlm = opsMonitor.wrapLlmClient(options.llm);
 
-  const bookmarkCapability = createBookmarkCapability({
+  const capabilityContext: AssistantShellCapabilityContext = {
     db: options.db,
     sqlite: options.sqlite,
     llm: monitoredLlm,
     eventBus,
     telegram: interactiveTelegram,
+    finalCardTelegram,
     statusReplies,
     clock,
-    extractionPorts: options.extractionPorts,
-    platformAdapters: options.platformAdapters,
+    logger,
     dashboardBaseUrl: options.dashboardBaseUrl,
-    autoStartWorker: options.autoStartWorkers,
-    sleep: options.sleep,
-    random: options.random,
-    onOpsAlert: (alert) => {
+    recordOpsAlert: (alert) => {
       void opsMonitor.recordCapabilityAlert(alert);
     },
-  });
+  };
 
-  const capabilities: readonly Capability[] = [
-    bookmarkCapability,
-    ...(options.extraCapabilities ?? []),
-  ];
+  const capabilities: readonly Capability[] =
+    typeof options.capabilities === 'function'
+      ? options.capabilities(capabilityContext)
+      : [...options.capabilities];
   capabilitiesRef = capabilities;
 
   const app = createShellApp({
@@ -235,7 +236,7 @@ export function createAssistantShell(
     allowedUserId: options.allowedTelegramUserId,
     dashboardBaseUrl: options.dashboardBaseUrl,
     clock,
-    logger: options.telegramLogger,
+    logger,
     onPollError: (event) => {
       void opsMonitor.recordPollerError(event);
     },
@@ -248,9 +249,6 @@ export function createAssistantShell(
     ...(telegramPacer
       ? [{ name: 'telegram-pacer', run: () => telegramPacer.stop() }]
       : []),
-    ...(options.closeBrowser
-      ? [{ name: 'playwright-browser', run: options.closeBrowser }]
-      : []),
     ...(options.cleanupHooks ?? []),
   ];
 
@@ -258,10 +256,10 @@ export function createAssistantShell(
     stopHttpServer: options.stopHttpServer,
     closeSseConnections: () => sseShutdownController.abort(),
     stopTelegramPoller: () => telegramPoller.stop(),
-    drainWorkers: async () => {
+    drainWorkers: async (forceAbortSignal) => {
       for (const capability of [...capabilities].reverse()) {
         if (capability.stop) {
-          await capability.stop();
+          await capability.stop(forceAbortSignal);
         }
       }
     },
@@ -277,7 +275,6 @@ export function createAssistantShell(
     eventBus,
     logger,
     capabilities,
-    bookmarkCapability,
     telegramPoller,
     telegramPacer,
     opsMonitor,
@@ -289,10 +286,6 @@ export function createAssistantShell(
     pollOnce(signal?: AbortSignal) {
       return telegramPoller.pollOnce(signal);
     },
-    async drainCaptures() {
-      if (!bookmarkCapability.worker) return 0;
-      return bookmarkCapability.worker.drain();
-    },
     async start() {
       for (const capability of capabilities) {
         if (capability.start) {
@@ -300,7 +293,7 @@ export function createAssistantShell(
         }
       }
       await telegramPoller.start();
-      if (options.autoStartWorkers !== false) {
+      if (options.autoStartOpsMonitor !== false) {
         opsMonitor.start();
       }
     },

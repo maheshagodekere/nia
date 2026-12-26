@@ -4,14 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createBookmarkCapability } from '../../src/capabilities/bookmark/index.js';
 import { createBookmarkRepository } from '../../src/capabilities/bookmark/repository.js';
 import { createBookmarkRouter } from '../../src/capabilities/bookmark/router.js';
+import { createAssistantShell } from '../../src/shell/assistant-shell.js';
 import type { Capability } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { createShellEventBus, type ShellEventBus } from '../../src/shell/events.js';
 import { createShellApp } from '../../src/shell/http.js';
 import { FakeLlmClient } from '../../src/shell/llm.js';
-import { createAssistantShell } from '../../src/shell/runtime.js';
 import { FakeTelegramApiClient } from '../helpers/shell-harness.js';
 import { createTestDatabase, type TestDatabase } from '../helpers/test-db.js';
 import { App } from '../../web/src/App';
@@ -529,8 +530,21 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
       allowedTelegramUserId: 123_456,
       telegram: new FakeTelegramApiClient(123_456),
       llm: new FakeLlmClient(() => ({ title: 'T', summary: 'S', tags: ['a'] })),
+      capabilities: (ctx) => [
+        createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          autoStartWorker: false,
+          onOpsAlert: ctx.recordOpsAlert,
+        }),
+      ],
       clock,
-      autoStartWorkers: false,
+      autoStartOpsMonitor: false,
       telegramPacer: false,
       sseHeartbeatMs: 0,
       ops: {
@@ -582,5 +596,143 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
     const warningBox = await screen.findByTestId('ops-warnings');
     expect(within(warningBox).getByText(/Backup stale/i)).toBeTruthy();
     expect(within(warningBox).getByText(/Low disk space/i)).toBeTruthy();
+  });
+
+  it('clears Re-extracting spinner and fires unchanged/upgrade toasts end-to-end against real Capture worker SSE events', async () => {
+    const testDb = createTestDatabase('nia-web-reextract-sse-');
+    cleanups.push(() => testDb.cleanup());
+
+    let extractMode: 'partial' | 'full' = 'partial';
+    const clock = new FakeClock(1_700_000_000_000);
+    let bookmarkCap!: ReturnType<typeof createBookmarkCapability>;
+
+    const shell = createAssistantShell({
+      db: testDb.db,
+      sqlite: testDb.sqlite,
+      allowedTelegramUserId: 123_456,
+      telegram: new FakeTelegramApiClient(123_456),
+      llm: new FakeLlmClient(() => ({
+        title: 'Recovered Full Guide',
+        summary: 'Full article body recovered via Re-extract.',
+        tags: ['sqlite', 'recovered-tag'],
+      })),
+      capabilities: (ctx) => {
+        bookmarkCap = createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          autoStartWorker: false,
+          extractionPorts: {
+            dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+            httpFetch: async () => {
+              if (extractMode === 'partial') {
+                return {
+                  status: 200,
+                  headers: { 'content-type': 'text/html; charset=utf-8' },
+                  body: '<!doctype html><html><head><title>Preview</title><meta property="og:description" content="Short preview only." /></head><body><p>Teaser.</p></body></html>',
+                };
+              }
+              return {
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=utf-8' },
+                body: `<!doctype html><html><head><title>Recovered Full Guide</title></head><body><article><h1>Recovered Full Guide</h1><p>${'Full article body recovered via real Capture worker Re-extract flow. '.repeat(6)}</p></article></body></html>`,
+              };
+            },
+          },
+          onOpsAlert: ctx.recordOpsAlert,
+        });
+        return [bookmarkCap];
+      },
+      clock,
+      autoStartOpsMonitor: false,
+      telegramPacer: false,
+      sseHeartbeatMs: 0,
+    });
+    cleanups.push(() => {
+      void shell.stop();
+    });
+
+    const repo = bookmarkCap.repository!;
+    const initCap = repo.enqueueCapture({
+      kind: 'capture',
+      rawUrl: 'https://medium.com/real-reextract',
+      canonicalUrl: 'https://medium.com/real-reextract',
+      nowMs: clock.now(),
+    });
+    repo.completeCaptureWithBookmark({
+      captureId: initCap.id,
+      canonicalUrl: 'https://medium.com/real-reextract',
+      rawUrl: 'https://medium.com/real-reextract',
+      resolvedUrl: null,
+      domain: 'medium.com',
+      platform: 'medium',
+      title: 'Partial Essay',
+      summary: 'Only preview available.',
+      userNote: null,
+      author: null,
+      publishedAt: null,
+      completeness: 'partial',
+      completenessReason: 'paywalled',
+      extractorUsed: 'stage1:medium',
+      tags: ['sqlite'],
+      nowMs: clock.advance(1000),
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      const absUrl = urlStr.startsWith('http') ? urlStr : `http://127.0.0.1:3000${urlStr}`;
+      const { signal: _jsdomSignal, ...rest } = init ?? {};
+      return shell.app.request(absUrl, rest);
+    }) as typeof fetch;
+
+    globalThis.EventSource = class extends FakeEventSource {
+      constructor(url: string) {
+        super(url, shell.eventBus);
+      }
+    } as unknown as typeof EventSource;
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Partial Essay')).toBeTruthy();
+    });
+
+    const card = screen.getByText('Partial Essay').closest('article')!;
+
+    // 1. Unchanged Re-extract: real worker runs -> spinner clears AND unchanged toast fires!
+    fireEvent.click(within(card).getByRole('button', { name: 'Re-extract' }));
+    await waitFor(() => {
+      expect(within(card).getByRole('button', { name: /Re-extracting/i })).toBeTruthy();
+    });
+
+    await bookmarkCap.worker!.drain();
+
+    await waitFor(() => {
+      expect(within(card).getByRole('button', { name: 'Re-extract' })).toBeTruthy();
+      expect(screen.getByText(/Extraction Completeness unchanged/i)).toBeTruthy();
+    });
+
+    // 2. Upgraded Re-extract: real worker upgrades partial -> full -> spinner clears, toast fires, tags & card update!
+    extractMode = 'full';
+    fireEvent.click(within(card).getByRole('button', { name: 'Re-extract' }));
+    await waitFor(() => {
+      expect(within(card).getByRole('button', { name: /Re-extracting/i })).toBeTruthy();
+    });
+
+    await bookmarkCap.worker!.drain();
+
+    await waitFor(() => {
+      expect(screen.getByText('Recovered Full Guide')).toBeTruthy();
+      expect(screen.getByText(/upgraded Bookmark to Full/i)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: /Re-extract/i })).toBeNull();
+    });
+    const sidebar = screen.getByRole('complementary');
+    await waitFor(() => {
+      expect(within(sidebar).getByRole('button', { name: /^#recovered-tag\b/i })).toBeTruthy();
+    });
   });
 });

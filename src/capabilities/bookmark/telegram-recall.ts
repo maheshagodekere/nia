@@ -4,13 +4,16 @@ import type { NiaDatabase } from '../../db/index.js';
 import { bookmarks, bookmarkTags, tags } from '../../db/schema.js';
 import type { Clock } from '../../shell/clock.js';
 import type { ShellEventBus } from '../../shell/events.js';
-import type {
-  TelegramDispatchContext,
-  TelegramInlineKeyboardButton,
-  TelegramInlineKeyboardMarkup,
-  TelegramUpdate,
+import {
+  isTelegramNotModifiedError,
+  type TelegramDispatchContext,
+  type TelegramInlineKeyboardButton,
+  type TelegramInlineKeyboardMarkup,
+  type TelegramUpdate,
 } from '../../shell/telegram.js';
+import { compileFts5Query } from './fts-query.js';
 import type { BookmarkDto, BookmarkRepository } from './repository.js';
+import { reconcileStatusReplyAfterOpen } from './status-sync.js';
 import { normalizeTag } from './tags.js';
 import {
   buildDashboardBookmarkUrl,
@@ -45,23 +48,7 @@ export function assertCallbackData(data: string): string {
   return data;
 }
 
-/**
- * Compiles arbitrary user search text into safe implicit-AND FTS5 prefix terms:
- * `"token1"* AND "token2"*` (ADR-0007). Prevents FTS5 syntax errors on hyphens,
- * colons, quotes, or operators.
- */
-export function compileFtsQuery(rawQuery: string): string | null {
-  const tokens = rawQuery
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu);
-
-  if (!tokens || tokens.length === 0) return null;
-
-  const unique = [...new Set(tokens)].slice(0, 12);
-  return unique.map((t) => `"${t}"*`).join(' AND ');
-}
+export { compileFts5Query as compileFtsQuery };
 
 function levenshteinDistance(a: string, b: string): number {
   const m = a.length;
@@ -314,7 +301,7 @@ export function createBookmarkTelegramRecall(
   }
 
   function searchBookmarksPaged(query: string, requestedPage: number): PagedResult<BookmarkDto> {
-    const matchExpr = compileFtsQuery(query);
+    const matchExpr = compileFts5Query(query);
     if (!matchExpr) {
       return { items: [], page: 1, totalPages: 1, totalCount: 0 };
     }
@@ -828,18 +815,33 @@ export function createBookmarkTelegramRecall(
           }),
         );
 
+        let latestStatus: string = 'queued';
         if (chatId !== undefined) {
           const handle = await ctx.statusReplies.openStatusReply(
             chatId,
             messageId,
             formatCaptureStageText('queued', { domain: bookmark.domain }),
           );
-          deps.repository.setCaptureStatusMessageId(capture.id, handle.messageId, deps.clock.now());
+          const updatedCapture = deps.repository.setCaptureStatusMessageId(
+            capture.id,
+            handle.messageId,
+            deps.clock.now(),
+          );
+          latestStatus = updatedCapture?.status ?? 'queued';
+          await reconcileStatusReplyAfterOpen({
+            capture: updatedCapture,
+            handle,
+            repository: deps.repository,
+            domain: bookmark.domain,
+            dashboardBaseUrl: deps.dashboardBaseUrl,
+          });
         }
 
         deps.eventBus.emit('bookmark:capture_updated', {
           captureId: capture.id,
-          status: 'queued',
+          status: latestStatus,
+          kind: 'reextract',
+          targetBookmarkId: bookmark.id,
           bookmarkId: bookmark.id,
           canonicalUrl: bookmark.canonicalUrl,
         });
@@ -875,32 +877,50 @@ export function createBookmarkTelegramRecall(
           text: 'Retrying LLM summarization…',
         });
 
-        const nowMs = deps.clock.now();
-        const requeued = ctx.commitUpdateAtomically(() =>
-          deps.repository.requeueFailedCapture(captureId, { nowMs }),
-        );
-
-        if (requeued && chatId !== undefined && messageId !== undefined) {
+        // Edit the failed bubble to `Queued` BEFORE committing status='queued' so a fast worker
+        // can never have its Extracting/Summarizing/Done edits overwritten by a Tier-1 Queued edit.
+        if (chatId !== undefined && messageId !== undefined) {
           const domain = (() => {
             try {
-              return new URL(requeued.canonicalUrl).hostname.replace(/^www\./, '');
+              return new URL(existing.canonicalUrl).hostname.replace(/^www\./, '');
             } catch {
               return undefined;
             }
           })();
-          await ctx.telegram.editMessageText({
-            chat_id: chatId,
-            message_id: messageId,
-            text: formatCaptureStageText('queued', { domain }),
-            link_preview_options: { is_disabled: true },
-          });
+          try {
+            await ctx.telegram.editMessageText({
+              chat_id: chatId,
+              message_id: messageId,
+              text: formatCaptureStageText('queued', { domain }),
+              link_preview_options: { is_disabled: true },
+            });
+          } catch (error) {
+            if (!isTelegramNotModifiedError(error)) {
+              throw error;
+            }
+          }
         }
 
-        deps.eventBus.emit('bookmark:capture_updated', {
-          captureId,
-          status: 'queued',
-          canonicalUrl: existing.canonicalUrl,
-        });
+        const nowMs = deps.clock.now();
+        const requeued = ctx.commitUpdateAtomically(() =>
+          deps.repository.requeueFailedCapture(captureId, {
+            nowMs,
+            ...(chatId !== undefined && messageId !== undefined
+              ? { telegramChatId: chatId, telegramStatusMessageId: messageId }
+              : {}),
+          }),
+        );
+
+        if (requeued) {
+          deps.eventBus.emit('bookmark:capture_updated', {
+            captureId: requeued.id,
+            status: 'queued',
+            kind: requeued.kind,
+            targetBookmarkId: requeued.targetBookmarkId,
+            bookmarkId: requeued.targetBookmarkId ?? undefined,
+            canonicalUrl: requeued.canonicalUrl,
+          });
+        }
 
         if (deps.autoStartWorker !== false) {
           deps.worker.notify();

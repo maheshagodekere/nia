@@ -4,12 +4,12 @@ import {
   type Capability,
 } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
+import { createShellLogger, type ShellLogger } from '../../src/shell/logger.js';
 import {
   createTelegramPoller,
   HttpTelegramApiClient,
   TelegramApiError,
   type TelegramApiClient,
-  type TelegramLogger,
 } from '../../src/shell/telegram.js';
 import { FakeTelegramApiClient } from '../helpers/shell-harness.js';
 import { createTestDatabase, type TestDatabase } from '../helpers/test-db.js';
@@ -29,20 +29,31 @@ describe('Telegram poller, HttpTelegramApiClient, allowlist, 409 backoff, and 4-
     return testDb;
   }
 
-  function createSpyLogger(): {
-    logger: TelegramLogger;
-    logs: Array<{ level: 'info' | 'warn' | 'error'; message: string; meta?: Record<string, unknown> }>;
+  function createSpyLogger(secrets: readonly string[] = []): {
+    logger: ShellLogger;
+    logs: Array<{ level: string; msg: string; raw: string; record: Record<string, unknown> }>;
   } {
     const logs: Array<{
-      level: 'info' | 'warn' | 'error';
-      message: string;
-      meta?: Record<string, unknown>;
+      level: string;
+      msg: string;
+      raw: string;
+      record: Record<string, unknown>;
     }> = [];
-    const logger: TelegramLogger = {
-      info: (message, meta) => logs.push({ level: 'info', message, meta }),
-      warn: (message, meta) => logs.push({ level: 'warn', message, meta }),
-      error: (message, meta) => logs.push({ level: 'error', message, meta }),
+    const recordLine = (line: string) => {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      logs.push({
+        level: String(parsed.level ?? ''),
+        msg: String(parsed.msg ?? ''),
+        raw: line,
+        record: parsed,
+      });
     };
+    const logger = createShellLogger({
+      level: 'debug',
+      secrets,
+      stdout: recordLine,
+      stderr: recordLine,
+    });
     return { logger, logs };
   }
 
@@ -238,7 +249,7 @@ describe('Telegram poller, HttpTelegramApiClient, allowlist, 409 backoff, and 4-
     expect(backoffDelays[0]!).toBeGreaterThanOrEqual(5_000);
     expect(backoffDelays[1]!).toBeGreaterThan(backoffDelays[0]!);
     const conflictLogs = logs.filter(
-      (l) => l.level === 'error' && l.message.includes('409'),
+      (l) => l.level === 'error' && l.msg.includes('409'),
     );
     expect(conflictLogs.length).toBe(2);
   });
@@ -461,5 +472,54 @@ describe('Telegram poller, HttpTelegramApiClient, allowlist, 409 backoff, and 4-
       lastError: null,
       lastErrorAt: null,
     });
+  });
+
+  it('routes Telegram poller logs through secret-redacted single-line JSON ShellLogger without leaking TELEGRAM_BOT_TOKEN', async () => {
+    const testDb = setupDb();
+    const fake = new FakeTelegramApiClient(101);
+    const secretToken = '123456789:AA_SECRET_POLLER_TOKEN_XYZ';
+    const { logger, logs } = createSpyLogger([secretToken]);
+
+    let attempts = 0;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    const failingTelegram: TelegramApiClient = Object.create(fake);
+    failingTelegram.getUpdates = async (_params, signal) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error(
+          `connect ECONNRESET https://api.telegram.org/bot${secretToken}/getUpdates`,
+        );
+      }
+      resolveDone();
+      await new Promise<void>((r) => {
+        if (signal?.aborted) return r();
+        signal?.addEventListener('abort', () => r(), { once: true });
+      });
+      return [];
+    };
+
+    const poller = createTelegramPoller({
+      db: testDb.db,
+      sqlite: testDb.sqlite,
+      telegram: failingTelegram,
+      capabilities: [],
+      allowedUserId: 101,
+      logger,
+      sleep: async () => {},
+    });
+
+    await poller.start();
+    await done;
+    await poller.stop();
+
+    const warnLogs = logs.filter((l) => l.level === 'warn');
+    expect(warnLogs).toHaveLength(1);
+    // Single-line JSON output with secret completely scrubbed
+    expect(warnLogs[0]!.raw.trim().split('\n')).toHaveLength(1);
+    expect(warnLogs[0]!.raw).not.toContain(secretToken);
+    expect(warnLogs[0]!.raw).toContain('/bot[REDACTED]/getUpdates');
   });
 });

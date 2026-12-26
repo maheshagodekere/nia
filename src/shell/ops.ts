@@ -589,29 +589,8 @@ export function formatStatusHtml(
       const summary = st.summary ?? (st.ok ? 'OK' : 'Degraded');
       lines.push(`${icon} <b>${escapeHtml(cap.metadata.name)}:</b> ${escapeHtml(summary)}`);
 
-      const metrics = st.metrics as
-        | {
-            captures?: {
-              queued?: number;
-              extracting?: number;
-              summarizing?: number;
-              failed?: number;
-            };
-            lastLlmError?: { code?: string; message?: string } | null;
-          }
-        | undefined;
-      if (metrics?.captures) {
-        const c = metrics.captures;
-        lines.push(
-          `  Captures: ${c.queued ?? 0} queued · ${c.extracting ?? 0} extracting · ${c.summarizing ?? 0} summarizing · ${c.failed ?? 0} failed`,
-        );
-      }
-      if (metrics?.lastLlmError?.code) {
-        lines.push(
-          `  Last LLM error: <code>${escapeHtml(metrics.lastLlmError.code)}</code> — ${escapeHtml(
-            (metrics.lastLlmError.message ?? '').slice(0, 120),
-          )}`,
-        );
+      for (const detailLine of st.detailLines ?? []) {
+        lines.push(`  ${escapeHtml(detailLine)}`);
       }
     }
   }
@@ -677,13 +656,8 @@ function writeShellStateValue(
   tx.immediate();
 }
 
-function titleForCapabilityAlert(key: string): string {
-  switch (key) {
-    case 'yt_dlp_consecutive_failures':
-      return 'yt-dlp extraction failures';
-    default:
-      return key.replace(/_/g, ' ');
-  }
+function titleForCapabilityAlert(alert: CapabilityOpsAlert): string {
+  return alert.title?.trim() || alert.key.replace(/_/g, ' ');
 }
 
 export function createOpsMonitor(options: OpsMonitorOptions): OpsMonitor {
@@ -783,7 +757,7 @@ export function createOpsMonitor(options: OpsMonitorOptions): OpsMonitor {
   }
 
   async function recordCapabilityAlert(alert: CapabilityOpsAlert): Promise<void> {
-    await dispatchAlert(alert.key, titleForCapabilityAlert(alert.key), alert.message);
+    await dispatchAlert(alert.key, titleForCapabilityAlert(alert), alert.message);
   }
 
   async function recordPollerError(event: TelegramPollErrorEvent): Promise<void> {

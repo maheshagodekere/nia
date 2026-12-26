@@ -34,7 +34,7 @@ export interface ShutdownCoordinatorOptions {
   readonly stopHttpServer?: () => Promise<void> | void;
   readonly closeSseConnections?: () => void;
   readonly stopTelegramPoller?: () => Promise<void> | void;
-  readonly drainWorkers?: () => Promise<void> | void;
+  readonly drainWorkers?: (forceAbortSignal?: AbortSignal) => Promise<void> | void;
   readonly cleanupHooks?: readonly ShutdownCleanupHook[];
   readonly sqlite?: Database.Database;
   readonly closeDatabase?: () => void;
@@ -168,10 +168,15 @@ export function createShutdownCoordinator(
 
     // 3. Drain in-flight Capture workers within bounded grace timeout
     if (options.drainWorkers) {
+      const drainAbortController = new AbortController();
       try {
-        const res = await awaitWithTimeout(invokeSafely(options.drainWorkers), drainTimeoutMs);
+        const res = await awaitWithTimeout(
+          invokeSafely(() => options.drainWorkers!(drainAbortController.signal)),
+          drainTimeoutMs,
+        );
         drainTimedOut = res.timedOut;
         if (drainTimedOut) {
+          drainAbortController.abort(new Error('Shutdown drain timeout exceeded'));
           options.logger?.warn(
             { drainTimeoutMs },
             'Capture worker drain reached grace cap; unfinished rows will recover to queued on next boot',

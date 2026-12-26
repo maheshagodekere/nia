@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { LlmError } from '../../../src/shell/llm.js';
 import type { TelegramInlineKeyboardMarkup } from '../../../src/shell/telegram.js';
 import {
   createShellTestHarness,
@@ -436,5 +437,55 @@ describe('Interactive Telegram recall commands (/tags, /tag, #tag, /recent, /fin
     const upgraded = harness.shell.bookmarkCapability.repository!.getBookmarkById(bmId!)!;
     expect(upgraded.completeness).toBe('full');
     expect(upgraded.tags.map((t) => t.name)).toContain('initial');
+  });
+
+  it('edits the Telegram bubble to Queued BEFORE requeueFailedCapture commits so a fast worker cannot be overwritten by a Tier-1 Queued edit', async () => {
+    const harness = createHarness({
+      llmHandler: () => {
+        throw new LlmError({
+          code: 'llm_auth_error',
+          message: 'HTTP 401 Invalid key',
+          retryable: false,
+        });
+      },
+    });
+
+    harness.telegram.enqueueMessage({
+      updateId: 601,
+      text: 'https://example.com/retry-order-race',
+    });
+    await harness.pollOnce();
+    await harness.drainCaptures();
+
+    const repo = harness.shell.bookmarkCapability.repository!;
+    const failedCap = repo.findFailedCaptureByCanonicalUrl('https://example.com/retry-order-race')!;
+    expect(failedCap.status).toBe('failed');
+
+    let statusWhenQueuedEditRan: string | undefined;
+    const origEdit = harness.telegram.editMessageText.bind(harness.telegram);
+    harness.telegram.editMessageText = async (params) => {
+      if (params.message_id === failedCap.telegramStatusMessageId && params.text.startsWith('Queued')) {
+        statusWhenQueuedEditRan = repo.getCaptureById(failedCap.id)?.status;
+      }
+      return origEdit(params);
+    };
+
+    harness.telegram.enqueueUpdate({
+      update_id: 602,
+      callback_query: {
+        id: 'cb-retry-order',
+        from: { id: harness.allowedUserId },
+        message: {
+          message_id: failedCap.telegramStatusMessageId!,
+          chat: { id: harness.allowedUserId, type: 'private' },
+        },
+        data: `bm:rt:${failedCap.id}`,
+      },
+    });
+    await harness.pollOnce();
+
+    // Capture MUST still have been 'failed' when the 'Queued' edit executed (so no worker could race ahead!)
+    expect(statusWhenQueuedEditRan).toBe('failed');
+    expect(repo.getCaptureById(failedCap.id)?.status).toBe('queued');
   });
 });

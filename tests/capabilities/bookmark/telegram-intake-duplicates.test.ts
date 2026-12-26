@@ -216,4 +216,211 @@ describe('Telegram multi-URL intake, forward_origin, crash-replay dedup, and dup
     await harness.drainCaptures();
     expect(harness.shell.bookmarkCapability.repository!.findBookmarkByCanonicalUrl(failUrl)).not.toBeNull();
   });
+
+  it('emits bookmark:updated SSE when a duplicate Telegram forward appends a distinct userNote', async () => {
+    const harness = createHarness();
+    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    harness.shell.eventBus.subscribe((ev) => {
+      events.push({ type: ev.type, data: ev.data as Record<string, unknown> });
+    });
+
+    harness.telegram.enqueueMessage({
+      updateId: 301,
+      messageId: 30,
+      text: 'Initial note https://example.com/sse-dup',
+    });
+    await harness.pollOnce();
+    await harness.drainCaptures();
+
+    events.length = 0;
+
+    // Duplicate forward with new distinct note -> must emit bookmark:updated!
+    harness.telegram.enqueueMessage({
+      updateId: 302,
+      messageId: 31,
+      text: 'Second appended note https://example.com/sse-dup',
+    });
+    await harness.pollOnce();
+
+    const updatedEv = events.find((e) => e.type === 'bookmark:updated');
+    expect(updatedEv).toBeDefined();
+    expect((updatedEv!.data.bookmark as { userNote?: string }).userNote).toBe(
+      'Initial note\n\nSecond appended note',
+    );
+  });
+
+  it('preserves a userNote merged onto an active Capture while extraction is already in flight', async () => {
+    let resolveExtractStarted!: () => void;
+    const extractStarted = new Promise<void>((resolve) => {
+      resolveExtractStarted = resolve;
+    });
+    let releaseExtract!: () => void;
+    const extractGate = new Promise<void>((resolve) => {
+      releaseExtract = resolve;
+    });
+    const seenPrompts: string[] = [];
+
+    const harness = createHarness({
+      httpFetch: async () => {
+        resolveExtractStarted();
+        await extractGate;
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          body: `<!doctype html><html><head><title>In-Flight Article</title></head><body><article><p>${'Detailed content for in-flight userNote merge regression test. '.repeat(6)}</p></article></body></html>`,
+        };
+      },
+      llmHandler: (req) => {
+        seenPrompts.push(req.userPrompt);
+        return {
+          title: 'In-Flight Article',
+          summary: 'Summarized cleanly with merged notes.',
+          tags: ['notes'],
+        };
+      },
+    });
+
+    harness.telegram.enqueueMessage({
+      updateId: 401,
+      messageId: 40,
+      text: 'First note https://example.com/in-flight-merge',
+    });
+    await harness.pollOnce();
+
+    // Start worker extraction and wait until it is mid-flight
+    const drainPromise = harness.drainCaptures();
+    await extractStarted;
+
+    // Duplicate forward arrives while Capture is actively extracting!
+    harness.telegram.enqueueMessage({
+      updateId: 402,
+      messageId: 41,
+      text: 'Late merged note https://example.com/in-flight-merge',
+    });
+    await harness.pollOnce();
+
+    // Resume extraction & finish
+    releaseExtract();
+    await drainPromise;
+
+    const saved = harness.shell.bookmarkCapability.repository!.findBookmarkByCanonicalUrl(
+      'https://example.com/in-flight-merge',
+    )!;
+    expect(saved.userNote).toBe('First note\n\nLate merged note');
+    expect(seenPrompts[0]).toContain('Late merged note');
+  });
+
+  it('never freezes Telegram status bubbles at Queued when worker claims or completes a Capture before openStatusReply() resolves', async () => {
+    // Case A: Worker claims AND finishes the Capture while openStatusReply's sendMessage is still waiting on the pacer
+    let resolveSendGate!: () => void;
+    const sendGate = new Promise<void>((resolve) => {
+      resolveSendGate = resolve;
+    });
+    let resolveSendEntered!: () => void;
+    const sendEntered = new Promise<void>((resolve) => {
+      resolveSendEntered = resolve;
+    });
+
+    const harnessA = createHarness();
+    const origSendA = harnessA.telegram.sendMessage.bind(harnessA.telegram);
+    let gatedOnce = false;
+    harnessA.telegram.sendMessage = async (params) => {
+      if (!gatedOnce && params.text.startsWith('Queued')) {
+        gatedOnce = true;
+        resolveSendEntered();
+        await sendGate;
+      }
+      return origSendA(params);
+    };
+
+    harnessA.telegram.enqueueMessage({
+      updateId: 501,
+      messageId: 50,
+      text: 'https://example.com/fast-worker-race',
+    });
+    const pollPromiseA = harnessA.pollOnce();
+    await sendEntered;
+
+    // Worker claims AND completes while telegramStatusMessageId is still null!
+    expect(await harnessA.drainCaptures()).toBe(1);
+
+    // Now openStatusReply resolves -> must immediately reconcile bubble to the final HTML Bookmark card!
+    resolveSendGate();
+    await pollPromiseA;
+
+    const queuedMsgA = harnessA.telegram.sentMessages[0]!;
+    const finalEditsA = harnessA.telegram.editedMessages.filter(
+      (e) => e.message_id === queuedMsgA.message_id && e.parse_mode === 'HTML',
+    );
+    expect(finalEditsA).toHaveLength(1);
+    expect(finalEditsA[0]!.text).toContain('Saved Bookmark');
+
+    // Case B: Worker claims Capture while telegramStatusMessageId is null, openStatusReply resolves mid-extract,
+    // and worker re-reads telegramStatusMessageId from SQLite before finishing
+    let resolveExtractEnteredB!: () => void;
+    const extractEnteredB = new Promise<void>((resolve) => {
+      resolveExtractEnteredB = resolve;
+    });
+    let releaseExtractB!: () => void;
+    const extractGateB = new Promise<void>((resolve) => {
+      releaseExtractB = resolve;
+    });
+    let resolveSendEnteredB!: () => void;
+    const sendEnteredB = new Promise<void>((resolve) => {
+      resolveSendEnteredB = resolve;
+    });
+    let releaseSendB!: () => void;
+    const sendGateB = new Promise<void>((resolve) => {
+      releaseSendB = resolve;
+    });
+
+    const harnessB = createHarness({
+      httpFetch: async () => {
+        resolveExtractEnteredB();
+        await extractGateB;
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          body: `<!doctype html><html><head><title>Race B</title></head><body><article><p>${'Long enough text to pass full extraction threshold in Case B race test. '.repeat(5)}</p></article></body></html>`,
+        };
+      },
+    });
+    const origSendB = harnessB.telegram.sendMessage.bind(harnessB.telegram);
+    let gatedOnceB = false;
+    harnessB.telegram.sendMessage = async (params) => {
+      if (!gatedOnceB && params.text.startsWith('Queued')) {
+        gatedOnceB = true;
+        resolveSendEnteredB();
+        await sendGateB;
+      }
+      return origSendB(params);
+    };
+
+    harnessB.telegram.enqueueMessage({
+      updateId: 502,
+      messageId: 51,
+      text: 'https://example.com/mid-extract-race',
+    });
+    const pollPromiseB = harnessB.pollOnce();
+    await sendEnteredB;
+
+    // Worker claims row while telegramStatusMessageId is still null and blocks in extraction
+    const drainPromiseB = harnessB.drainCaptures();
+    await extractEnteredB;
+
+    // Now openStatusReply resolves and writes telegramStatusMessageId while Capture is still extracting
+    releaseSendB();
+    await pollPromiseB;
+
+    // Now extraction & summarization finish -> worker re-reads telegramStatusMessageId and delivers final card!
+    releaseExtractB();
+    await drainPromiseB;
+
+    const queuedMsgB = harnessB.telegram.sentMessages[0]!;
+    const finalEditsB = harnessB.telegram.editedMessages.filter(
+      (e) => e.message_id === queuedMsgB.message_id && e.parse_mode === 'HTML',
+    );
+    expect(finalEditsB).toHaveLength(1);
+    expect(finalEditsB[0]!.text).toContain('Saved Bookmark');
+  });
 });

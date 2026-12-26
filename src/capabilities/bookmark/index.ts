@@ -21,6 +21,7 @@ import { createCaptureHousekeeper } from './housekeeping.js';
 import { createLazyPlaywrightManager } from './playwright.js';
 import { createBookmarkRepository, type BookmarkRepository } from './repository.js';
 import { createBookmarkRouter } from './router.js';
+import { reconcileStatusReplyAfterOpen } from './status-sync.js';
 import { createBookmarkSummarizer } from './summarizer.js';
 import {
   extractUrlsAndNoteFromMessage,
@@ -118,6 +119,7 @@ export function createBookmarkCapability(
           deps.onOpsAlert?.({
             key: 'yt_dlp_consecutive_failures',
             severity: 'warning',
+            title: 'yt-dlp extraction failures',
             message: `yt-dlp failed ${consecutiveYtDlpFailures} consecutive times (${lastYtDlpError.slice(0, 160)})`,
           });
         }
@@ -219,8 +221,18 @@ export function createBookmarkCapability(
           : null;
 
         type IntakeDecision =
-          | { readonly kind: 'enqueued'; readonly captureId: number; readonly domain: string }
-          | { readonly kind: 'replayed'; readonly captureId: number; readonly needsStatusReply: boolean; readonly domain: string }
+          | {
+              readonly kind: 'enqueued';
+              readonly captureId: number;
+              readonly domain: string;
+              readonly canonicalUrl: string;
+            }
+          | {
+              readonly kind: 'replayed';
+              readonly captureId: number;
+              readonly needsStatusReply: boolean;
+              readonly domain: string;
+            }
           | { readonly kind: 'already_saved'; readonly bookmarkId: number; readonly noteAdded: boolean }
           | { readonly kind: 'already_queued'; readonly domain: string; readonly noteAdded: boolean };
 
@@ -305,6 +317,7 @@ export function createBookmarkCapability(
                   kind: 'enqueued',
                   captureId: reset.id,
                   domain: urlItem.domain,
+                  canonicalUrl: reset.canonicalUrl,
                 });
                 continue;
               }
@@ -325,6 +338,7 @@ export function createBookmarkCapability(
               kind: 'enqueued',
               captureId: created.id,
               domain: urlItem.domain,
+              canonicalUrl: created.canonicalUrl,
             });
           }
 
@@ -351,7 +365,18 @@ export function createBookmarkCapability(
                 message.message_id,
                 replyText,
               );
-              repository.setCaptureStatusMessageId(decision.captureId, handle.messageId, clock.now());
+              const updatedCapture = repository.setCaptureStatusMessageId(
+                decision.captureId,
+                handle.messageId,
+                clock.now(),
+              );
+              await reconcileStatusReplyAfterOpen({
+                capture: updatedCapture,
+                handle,
+                repository,
+                domain: decision.domain,
+                dashboardBaseUrl: deps.dashboardBaseUrl,
+              });
             }
             continue;
           }
@@ -368,14 +393,33 @@ export function createBookmarkCapability(
               message.message_id,
               replyText,
             );
-            repository.setCaptureStatusMessageId(decision.captureId, handle.messageId, clock.now());
+            const updatedCapture = repository.setCaptureStatusMessageId(
+              decision.captureId,
+              handle.messageId,
+              clock.now(),
+            );
+            await reconcileStatusReplyAfterOpen({
+              capture: updatedCapture,
+              handle,
+              repository,
+              domain: decision.domain,
+              dashboardBaseUrl: deps.dashboardBaseUrl,
+            });
             deps.eventBus.emit('bookmark:capture_updated', {
               captureId: decision.captureId,
-              status: 'queued',
+              status: updatedCapture?.status ?? 'queued',
+              kind: 'capture',
+              targetBookmarkId: updatedCapture?.targetBookmarkId ?? null,
+              canonicalUrl: decision.canonicalUrl,
             });
           } else if (decision.kind === 'already_saved') {
             const saved = repository.getBookmarkById(decision.bookmarkId);
             if (saved) {
+              if (decision.noteAdded) {
+                deps.eventBus.emit('bookmark:updated', {
+                  bookmark: saved,
+                });
+              }
               const card = formatBookmarkCardHtml(saved, {
                 dashboardBaseUrl: deps.dashboardBaseUrl,
                 headerPrefix: formatAlreadySavedHeader(saved.createdAt, decision.noteAdded),
@@ -432,6 +476,8 @@ export function createBookmarkCapability(
       deps.eventBus.emit('bookmark:capture_updated', {
         captureId: updated.id,
         status: 'queued',
+        kind: updated.kind,
+        targetBookmarkId: updated.targetBookmarkId,
         canonicalUrl: updated.canonicalUrl,
       });
       if (deps.autoStartWorker !== false) {
@@ -445,6 +491,8 @@ export function createBookmarkCapability(
       deps.eventBus.emit('bookmark:capture_updated', {
         captureId: updated.id,
         status: 'dismissed',
+        kind: updated.kind,
+        targetBookmarkId: updated.targetBookmarkId,
         canonicalUrl: updated.canonicalUrl,
       });
       return updated;
@@ -456,11 +504,21 @@ export function createBookmarkCapability(
         worker.start();
       }
     },
-    async stop() {
+    async stop(forceAbortSignal?: AbortSignal) {
       housekeeper.stop();
-      await worker.stop();
-      if (ownedPlaywright) {
-        await ownedPlaywright.close();
+      const onForceAbort = () => {
+        if (ownedPlaywright) {
+          void ownedPlaywright.close();
+        }
+      };
+      forceAbortSignal?.addEventListener('abort', onForceAbort, { once: true });
+      try {
+        await worker.stop(forceAbortSignal);
+      } finally {
+        forceAbortSignal?.removeEventListener('abort', onForceAbort);
+        if (ownedPlaywright) {
+          await ownedPlaywright.close();
+        }
       }
     },
     getStatus() {
@@ -470,6 +528,7 @@ export function createBookmarkCapability(
         alerts.push({
           key: 'yt_dlp_consecutive_failures',
           severity: 'warning',
+          title: 'yt-dlp extraction failures',
           message: `yt-dlp failed ${consecutiveYtDlpFailures} consecutive times${
             lastYtDlpError ? ` (${lastYtDlpError.slice(0, 160)})` : ''
           }`,
@@ -483,9 +542,19 @@ export function createBookmarkCapability(
         `${metrics.captures.failed} failed`,
       ];
 
+      const detailLines: string[] = [
+        `Captures: ${metrics.captures.queued} queued · ${metrics.captures.extracting} extracting · ${metrics.captures.summarizing} summarizing · ${metrics.captures.failed} failed`,
+      ];
+      if (metrics.lastLlmError?.code) {
+        detailLines.push(
+          `Last LLM error: ${metrics.lastLlmError.code} — ${metrics.lastLlmError.message.slice(0, 120)}`,
+        );
+      }
+
       return {
         ok: alerts.length === 0,
         summary: summaryParts.join(', '),
+        detailLines,
         metrics: {
           ...metrics,
           consecutiveYtDlpFailures,

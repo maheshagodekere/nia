@@ -267,4 +267,96 @@ describe('Safe non-downgrading Re-extract (via Composition-Root Harness)', () =>
     expect(repo.getCaptureById(reextractCap.id)?.status).toBe('dismissed');
     expect(repo.getCaptureById(reextractCap.id)?.extractedPayloadJson).toBeNull();
   });
+
+  it('emits standardized SSE events (kind=reextract, targetBookmarkId, upgraded flag, bookmark:tags_updated) on unchanged and upgraded Re-extracts', async () => {
+    let phase: 'partial' | 'full' = 'partial';
+    const harness = createHarness({
+      httpFetch: async () => {
+        if (phase === 'partial') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            body: '<!doctype html><html><head><title>Preview</title><meta property="og:description" content="Short public preview." /></head><body><p>Teaser.</p></body></html>',
+          };
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          body: `<!doctype html><html><head><title>Full Article</title></head><body><article><h1>Full Article</h1><p>${'Detailed technical content exceeding two hundred characters for full extraction. '.repeat(5)}</p></article></body></html>`,
+        };
+      },
+      llmHandler: () => ({
+        title: phase === 'full' ? 'Full Article' : 'Preview',
+        summary: phase === 'full' ? 'Full summary.' : 'Preview summary.',
+        tags: phase === 'full' ? ['sqlite', 'upgrade-tag'] : ['sqlite'],
+      }),
+    });
+
+    harness.telegram.enqueueMessage({
+      updateId: 950,
+      text: 'https://sse.example.com/post',
+    });
+    await harness.pollOnce();
+    await harness.drainCaptures();
+
+    const repo = harness.shell.bookmarkCapability.repository!;
+    const saved = repo.findBookmarkByCanonicalUrl('https://sse.example.com/post')!;
+    expect(saved.completeness).toBe('partial');
+
+    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const unsubscribe = harness.shell.eventBus.subscribe((ev) => {
+      events.push({ type: ev.type, data: ev.data as Record<string, unknown> });
+    });
+
+    // 1. Unchanged Re-extract emits kind='reextract', targetBookmarkId, upgraded=false
+    repo.enqueueReextract(saved.id, { nowMs: harness.clock.advance(1000) });
+    await harness.drainCaptures();
+
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'bookmark:capture_updated' &&
+          e.data.status === 'extracting' &&
+          e.data.kind === 'reextract' &&
+          e.data.targetBookmarkId === saved.id,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'bookmark:capture_updated' &&
+          e.data.status === 'completed' &&
+          e.data.kind === 'reextract' &&
+          e.data.targetBookmarkId === saved.id &&
+          e.data.upgraded === false,
+      ),
+    ).toBe(true);
+
+    // 2. Upgraded Re-extract emits bookmark:updated with upgraded=true AND bookmark:tags_updated
+    events.length = 0;
+    phase = 'full';
+    repo.enqueueReextract(saved.id, { nowMs: harness.clock.advance(1000) });
+    await harness.drainCaptures();
+
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'bookmark:capture_updated' &&
+          e.data.status === 'completed' &&
+          e.data.kind === 'reextract' &&
+          e.data.targetBookmarkId === saved.id &&
+          e.data.upgraded === true,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'bookmark:updated' &&
+          e.data.upgraded === true &&
+          (e.data.bookmark as { id?: number })?.id === saved.id,
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.type === 'bookmark:tags_updated')).toBe(true);
+    unsubscribe();
+  });
 });

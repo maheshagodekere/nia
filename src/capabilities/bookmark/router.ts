@@ -114,7 +114,7 @@ export function createBookmarkRouter(options: BookmarkRouterOptions): Hono {
 
     const body = await readJsonObject(c.req.raw);
     const rawName = typeof body?.name === 'string' ? body.name : '';
-    const confirmMerge = body?.confirmMerge !== false;
+    const confirmMerge = body?.confirmMerge === true;
 
     const result = renameOrMergeTag(repository, tagId, rawName, confirmMerge, clock.now());
     if (!result.ok) {

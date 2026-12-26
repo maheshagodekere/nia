@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBookmarkCapability } from '../../src/capabilities/bookmark/index.js';
 import { shellState } from '../../src/db/schema.js';
+import { createAssistantShell } from '../../src/shell/assistant-shell.js';
 import type { Capability } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { FakeLlmClient, LlmError } from '../../src/shell/llm.js';
-import { createAssistantShell } from '../../src/shell/runtime.js';
 import {
   createShellTestHarness,
   FakeTelegramApiClient,
@@ -316,8 +317,21 @@ describe('Proactive 12h-cooled-down Telegram DM ops alerts and HEALTHCHECK_PING_
       allowedTelegramUserId: 123_456,
       telegram: telegram1,
       llm: new FakeLlmClient(() => ({ title: 'T', summary: 'S', tags: ['a'] })),
+      capabilities: (ctx) => [
+        createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          autoStartWorker: false,
+          onOpsAlert: ctx.recordOpsAlert,
+        }),
+      ],
       clock,
-      autoStartWorkers: false,
+      autoStartOpsMonitor: false,
       telegramPacer: false,
       ops: {
         databasePath: testDb.dbPath,
@@ -358,8 +372,21 @@ describe('Proactive 12h-cooled-down Telegram DM ops alerts and HEALTHCHECK_PING_
       allowedTelegramUserId: 123_456,
       telegram: telegram2,
       llm: new FakeLlmClient(() => ({ title: 'T', summary: 'S', tags: ['a'] })),
+      capabilities: (ctx) => [
+        createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          autoStartWorker: false,
+          onOpsAlert: ctx.recordOpsAlert,
+        }),
+      ],
       clock,
-      autoStartWorkers: false,
+      autoStartOpsMonitor: false,
       telegramPacer: false,
       ops: {
         databasePath: testDb.dbPath,
@@ -668,5 +695,48 @@ describe('Proactive 12h-cooled-down Telegram DM ops alerts and HEALTHCHECK_PING_
     expect(
       harness.telegram.sentMessages.filter((m) => /409 Conflict/i.test(m.text)),
     ).toHaveLength(1);
+  });
+
+  it('renders generic Capability detailLines in /status and uses CapabilityOpsAlert.title without Capability-specific hardcoding (ADR-0003)', async () => {
+    const customCap: Capability = {
+      metadata: {
+        id: 'notes',
+        name: 'Notes',
+        description: 'Custom v2 Capability',
+        routePath: '/notes',
+      },
+      getStatus: () => ({
+        ok: false,
+        summary: '12 notes · sync degraded',
+        detailLines: ['Queue: 2 pending · 1 failed'],
+        alerts: [
+          {
+            key: 'notes_sync_failed',
+            severity: 'warning',
+            title: 'Notes sync failures',
+            message: '3 consecutive sync timeouts',
+          },
+        ],
+      }),
+    };
+
+    const harness = createShellTestHarness({
+      extraCapabilities: [customCap],
+    });
+    harnesses.push(harness);
+
+    harness.telegram.enqueueMessage({ updateId: 801, text: '/status' });
+    await harness.pollOnce();
+
+    const statusMsg = harness.telegram.sentMessages[0]!;
+    expect(statusMsg.text).toContain('Notes:');
+    expect(statusMsg.text).toContain('Queue: 2 pending · 1 failed');
+
+    await harness.shell.opsMonitor.checkNow();
+    const alertMsg = harness.telegram.sentMessages.find((m) =>
+      m.text.includes('Notes sync failures'),
+    );
+    expect(alertMsg).toBeDefined();
+    expect(alertMsg!.text).toContain('3 consecutive sync timeouts');
   });
 });

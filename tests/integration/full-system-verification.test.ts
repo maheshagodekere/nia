@@ -4,12 +4,17 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExtractionHttpResponse } from '../../src/capabilities/bookmark/extractor.js';
+import {
+  createBookmarkCapability,
+  type BookmarkCapabilityInstance,
+} from '../../src/capabilities/bookmark/index.js';
+import { verifyAndRebuildBookmarksAfterRestore } from '../../src/capabilities/bookmark/restore.js';
 import { captures } from '../../src/db/schema.js';
+import { createAssistantShell } from '../../src/shell/assistant-shell.js';
 import { runOnlineBackup } from '../../src/shell/backup.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { FakeLlmClient, LlmError } from '../../src/shell/llm.js';
 import { restoreDatabaseFromSnapshot } from '../../src/shell/restore.js';
-import { createAssistantShell } from '../../src/shell/runtime.js';
 import type { PacerScheduler } from '../../src/shell/telegram-pacer.js';
 import { FakeTelegramApiClient } from '../helpers/shell-harness.js';
 import { createTestDatabase } from '../helpers/test-db.js';
@@ -159,6 +164,8 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       },
     };
 
+    let bookmarkCapability!: BookmarkCapabilityInstance;
+
     const shell = createAssistantShell({
       db: testDb.db,
       sqlite: testDb.sqlite,
@@ -167,7 +174,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       telegram,
       llm,
       clock,
-      autoStartWorkers: false,
+      autoStartOpsMonitor: false,
       sseHeartbeatMs: 0,
       // Real 4-tier outbound pacer driven deterministically by FakeClock (zero real sleeps!)
       telegramPacer: {
@@ -192,14 +199,31 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
           return new Response('ok', { status: 200 });
         },
       },
-      closeBrowser: () => {
-        browserClosed = true;
-      },
-      sleep: async (ms) => {
-        clock.advance(ms);
-      },
-      random: () => 0.5,
-      extractionPorts: {
+      cleanupHooks: [
+        {
+          name: 'playwright-browser',
+          run: () => {
+            browserClosed = true;
+          },
+        },
+      ],
+      capabilities: (ctx) => {
+        bookmarkCapability = createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          dashboardBaseUrl: ctx.dashboardBaseUrl,
+          autoStartWorker: false,
+          onOpsAlert: ctx.recordOpsAlert,
+          sleep: async (ms) => {
+            clock.advance(ms);
+          },
+          random: () => 0.5,
+          extractionPorts: {
         dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
         fetchWithBrowser: async (url) => ({
           ok: false,
@@ -309,7 +333,11 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
           };
         },
       },
+        });
+        return [bookmarkCapability];
+      },
     });
+    const drainCaptures = () => bookmarkCapability.worker!.drain();
     cleanups.push(async () => {
       if (!shell.shutdownCoordinator.isShuttingDown) {
         await shell.stop('test-cleanup');
@@ -394,7 +422,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
     expect(telegram.sentMessages.some((m) => m.text.includes('1/4 · x.com'))).toBe(true);
     expect(telegram.sentMessages.some((m) => m.text.includes('4/4 · instagram.com'))).toBe(true);
 
-    await shell.drainCaptures();
+    await drainCaptures();
 
     // Verify SSRF URL never triggered an outbound HTTP fetch
     expect(httpRequestedUrls.some((u) => u.includes('192.168.1.1'))).toBe(false);
@@ -452,7 +480,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       text: 'https://retry-me.example.com/checkpoint',
     });
     await shell.pollOnce();
-    await shell.drainCaptures();
+    await drainCaptures();
 
     expect(retryArticleHttpFetches).toBe(1);
     const failedListRes = await shell.app.request('/api/bookmarks/captures/failed', {
@@ -482,7 +510,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       },
     });
     await shell.pollOnce();
-    await shell.drainCaptures();
+    await drainCaptures();
 
     expect(telegram.answeredCallbacks.some((c) => c.callback_query_id === 'cb-retry-1')).toBe(true);
     // ZERO re-scrape! HTTP fetch count stayed 1!
@@ -521,7 +549,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       body: '{}',
     });
     expect(reextract1Res.status).toBe(202);
-    await shell.drainCaptures();
+    await drainCaptures();
 
     // Must NOT downgrade Partial -> Metadata-Only and must skip LLM
     expect(llm.calls.length).toBe(llmCallsBeforeNoopReextract);
@@ -540,7 +568,7 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       body: '{}',
     });
     expect(reextract2Res.status).toBe(202);
-    await shell.drainCaptures();
+    await drainCaptures();
 
     const mediumUpgraded = (
       (await (await shell.app.request(`/api/bookmarks/${mediumBookmark.id}`, { headers: TAILSCALE_AUTH_HEADERS })).json()) as {
@@ -665,9 +693,10 @@ describe('Full-Stack Nia v1 System Integration Verification (Spec #17 & Ticket #
       snapshotPath: backupResult.archivePath!,
       targetDbPath: restoredDbPath,
       now: () => new Date(clock.now()),
+      afterRestore: verifyAndRebuildBookmarksAfterRestore,
     });
     expect(restoreResult.integrityOk).toBe(true);
-    expect(restoreResult.bookmarkCount).toBe(5);
+    expect(restoreResult.postRestore.bookmarkCount).toBe(5);
     const verifyRestored = new Database(restoredDbPath, { readonly: true });
     try {
       const countRow = verifyRestored.prepare('SELECT COUNT(*) as c FROM bookmarks').get() as { c: number };

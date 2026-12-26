@@ -29,27 +29,38 @@ read_env_key() {
 PORT="$(read_env_key "$NIA_ENV_FILE" "PORT")"
 PORT="${PORT:-3000}"
 
+run_as_nia() {
+  if [[ "$(id -u)" -eq 0 ]] && id "$NIA_USER" >/dev/null 2>&1; then
+    sudo -u "$NIA_USER" -- "$@"
+  else
+    "$@"
+  fi
+}
+
 echo "[nia-deploy] Deploying Nia in ${NIA_APP_DIR}..."
 cd "$NIA_APP_DIR"
 
 echo "[nia-deploy] Pulling latest commits (fast-forward only)..."
-git pull --ff-only
+run_as_nia git pull --ff-only
 
 echo "[nia-deploy] Installing dependencies (npm ci)..."
-npm ci
+run_as_nia env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
 
 echo "[nia-deploy] Building server and Tag Dashboard SPA (npm run build)..."
-npm run build
+run_as_nia npm run build
 
 echo "[nia-deploy] Checking Playwright Chromium installation under ${PLAYWRIGHT_BROWSERS_PATH}..."
-if [[ -x "${NIA_APP_DIR}/node_modules/.bin/playwright" ]]; then
+PLAYWRIGHT_BIN=""
+if [[ -x "${NIA_APP_DIR}/node_modules/.bin/playwright-core" ]]; then
+  PLAYWRIGHT_BIN="${NIA_APP_DIR}/node_modules/.bin/playwright-core"
+elif [[ -x "${NIA_APP_DIR}/node_modules/.bin/playwright" ]]; then
+  PLAYWRIGHT_BIN="${NIA_APP_DIR}/node_modules/.bin/playwright"
+fi
+
+if [[ -n "$PLAYWRIGHT_BIN" ]]; then
   export PLAYWRIGHT_BROWSERS_PATH
-  if [[ "$(id -u)" -eq 0 ]] && id "$NIA_USER" >/dev/null 2>&1; then
-    sudo -u "$NIA_USER" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
-      npx playwright install chromium
-  else
-    npx playwright install chromium
-  fi
+  run_as_nia env PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
+    "$PLAYWRIGHT_BIN" install chromium
 else
   echo "[nia-deploy] Playwright package not installed in node_modules; skipping browser binary check."
 fi

@@ -19,7 +19,7 @@ const sampleSchema = z
   .strict();
 
 describe('GeminiLlmClient', () => {
-  it('constructs a valid @google/genai request with Zod v4 responseJsonSchema, thinkingLevel=minimal, no forbidden params, and Search Grounding disabled', async () => {
+  it('constructs a valid @google/genai request for default gemini-2.5-flash using thinkingBudget=0 (not Gemini-3-only thinkingLevel), Zod v4 responseJsonSchema, no forbidden params, and Search Grounding disabled', async () => {
     const capturedRequests: GeminiGenerateContentParams[] = [];
 
     const generateContent: GeminiGenerateContentFn = async (params) => {
@@ -59,8 +59,9 @@ describe('GeminiLlmClient', () => {
     expect(req.config?.responseMimeType).toBe('application/json');
     expect(req.config?.responseJsonSchema).toEqual(z.toJSONSchema(sampleSchema));
     expect(req.config?.thinkingConfig).toEqual({
-      thinkingLevel: ThinkingLevel.MINIMAL,
+      thinkingBudget: 0,
     });
+    expect(req.config?.thinkingConfig).not.toHaveProperty('thinkingLevel');
 
     // Must leave temperature unset, omit unsupported penalties, and keep Search Grounding disabled
     expect(req.config).not.toHaveProperty('temperature');
@@ -83,36 +84,73 @@ describe('GeminiLlmClient', () => {
     });
   });
 
-  it('supports overriding model and thinkingLevel from config', async () => {
+  it('maps LLM_THINKING_LEVEL to thinkingBudget for Gemini 2.5 models and thinkingLevel for Gemini 3 / gemini-helium models', async () => {
     const capturedRequests: GeminiGenerateContentParams[] = [];
+    const mockGenerate: GeminiGenerateContentFn = async (params) => {
+      capturedRequests.push(params);
+      return {
+        text: JSON.stringify({
+          title: 'Short Note',
+          summary: 'Concise note summary.',
+          tags: ['notes'],
+        }),
+      };
+    };
 
-    const client = new GeminiLlmClient({
+    // Gemini 2.5 Flash-Lite with low -> thinkingBudget: 1024 (no thinkingLevel)
+    const client25 = new GeminiLlmClient({
       apiKey: 'AIzaSyTestKey123',
       model: 'gemini-2.5-flash-lite',
       thinkingLevel: 'low',
-      generateContent: async (params) => {
-        capturedRequests.push(params);
-        return {
-          text: JSON.stringify({
-            title: 'Short Note',
-            summary: 'Concise note summary.',
-            tags: ['notes'],
-          }),
-        };
-      },
+      generateContent: mockGenerate,
     });
-
-    const result = await client.generateStructured({
+    const res25 = await client25.generateStructured({
       systemPrompt: 'System',
       userPrompt: 'User',
       schema: sampleSchema,
     });
-
     expect(capturedRequests[0]?.model).toBe('gemini-2.5-flash-lite');
     expect(capturedRequests[0]?.config?.thinkingConfig).toEqual({
-      thinkingLevel: ThinkingLevel.LOW,
+      thinkingBudget: 1024,
     });
-    expect(result.model).toBe('gemini-2.5-flash-lite');
+    expect(capturedRequests[0]?.config?.thinkingConfig).not.toHaveProperty('thinkingLevel');
+    expect(res25.model).toBe('gemini-2.5-flash-lite');
+
+    // Gemini 3 Flash with minimal -> thinkingLevel: MINIMAL (no thinkingBudget)
+    const client3 = new GeminiLlmClient({
+      apiKey: 'AIzaSyTestKey123',
+      model: 'gemini-3-flash-preview',
+      thinkingLevel: 'minimal',
+      generateContent: mockGenerate,
+    });
+    await client3.generateStructured({
+      systemPrompt: 'System',
+      userPrompt: 'User',
+      schema: sampleSchema,
+    });
+    expect(capturedRequests[1]?.model).toBe('gemini-3-flash-preview');
+    expect(capturedRequests[1]?.config?.thinkingConfig).toEqual({
+      thinkingLevel: ThinkingLevel.MINIMAL,
+    });
+    expect(capturedRequests[1]?.config?.thinkingConfig).not.toHaveProperty('thinkingBudget');
+
+    // gemini-helium with high -> thinkingLevel: HIGH (no thinkingBudget)
+    const clientHelium = new GeminiLlmClient({
+      apiKey: 'AIzaSyTestKey123',
+      model: 'gemini-helium',
+      thinkingLevel: 'high',
+      generateContent: mockGenerate,
+    });
+    await clientHelium.generateStructured({
+      systemPrompt: 'System',
+      userPrompt: 'User',
+      schema: sampleSchema,
+    });
+    expect(capturedRequests[2]?.model).toBe('gemini-helium');
+    expect(capturedRequests[2]?.config?.thinkingConfig).toEqual({
+      thinkingLevel: ThinkingLevel.HIGH,
+    });
+    expect(capturedRequests[2]?.config?.thinkingConfig).not.toHaveProperty('thinkingBudget');
   });
 
   it('classifies 429 RESOURCE_EXHAUSTED as retryable llm_rate_limited and parses retryDelay / Retry-After', async () => {

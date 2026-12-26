@@ -358,4 +358,11 @@ describe('LazyPlaywrightManager', () => {
     await manager.close();
     expect(fakeBrowser.closeCount).toBe(2);
   });
+
+  it('resolves installed playwright-core package cleanly for Stage 3 extraction', async () => {
+    const mod = (await import('playwright-core')) as {
+      chromium?: { launch?: unknown };
+    };
+    expect(typeof mod.chromium?.launch).toBe('function');
+  });
 });

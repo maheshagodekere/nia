@@ -6,6 +6,7 @@ import {
   DEFAULT_LLM_MODEL,
   parseConfig,
 } from '../shell/config.js';
+import { createSecretRedactor } from '../shell/logger.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -101,14 +102,19 @@ export async function defaultDetectTailscaleStatus(): Promise<TailscaleDetectedI
 
 export async function defaultVerifyTelegramToken(
   token: string,
+  fetchFn: typeof fetch = fetch,
 ): Promise<TelegramValidationResult> {
+  const redactor = createSecretRedactor([token]);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
-      method: 'GET',
-      signal: controller.signal,
-    });
+    const response = await fetchFn(
+      `https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`,
+      {
+        method: 'GET',
+        signal: controller.signal,
+      },
+    );
     if (!response.ok) {
       return { ok: false, error: `HTTP ${response.status}` };
     }
@@ -118,26 +124,33 @@ export async function defaultVerifyTelegramToken(
       description?: string;
     };
     if (!payload.ok) {
-      return { ok: false, error: payload.description ?? 'Telegram getMe returned ok=false' };
+      return {
+        ok: false,
+        error: redactor.redactString(payload.description ?? 'Telegram getMe returned ok=false'),
+      };
     }
     return { ok: true, username: payload.result?.username };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'network error';
-    return { ok: false, error: msg };
+    return { ok: false, error: redactor.redactString(msg) };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function defaultVerifyGeminiConfig(params: {
-  readonly apiKey: string;
-  readonly model: string;
-}): Promise<GeminiValidationResult> {
+export async function defaultVerifyGeminiConfig(
+  params: {
+    readonly apiKey: string;
+    readonly model: string;
+  },
+  fetchFn: typeof fetch = fetch,
+): Promise<GeminiValidationResult> {
+  const redactor = createSecretRedactor([params.apiKey]);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     const normalizedModel = params.model.replace(/^models\//, '');
-    const response = await fetch(
+    const response = await fetchFn(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(normalizedModel)}`,
       {
         method: 'GET',
@@ -154,7 +167,7 @@ export async function defaultVerifyGeminiConfig(params: {
     return { ok: true, modelName: payload.name ?? `models/${normalizedModel}` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'network error';
-    return { ok: false, error: msg };
+    return { ok: false, error: redactor.redactString(msg) };
   } finally {
     clearTimeout(timer);
   }

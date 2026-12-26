@@ -64,7 +64,7 @@ export interface CaptureWorker {
   pruneExpiredCaptures(): number;
   notify(): void;
   start(): void;
-  stop(): Promise<void>;
+  stop(forceAbortSignal?: AbortSignal): Promise<void>;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -141,26 +141,58 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
   let running = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let staleSweepTimer: ReturnType<typeof setInterval> | null = null;
-  let stopController: AbortController | null = null;
+  let sleepAbortController: AbortController | null = null;
+  let extractAbortController: AbortController | null = null;
   const activeSlotPromises = new Map<number, Promise<void>>();
 
+  function resolveStatusTarget(
+    captureId: number,
+    fallbackChatId: number | null,
+    fallbackMessageId: number | null,
+  ): { readonly chatId: number | null; readonly statusMessageId: number | null } {
+    const latest = options.repository.getCaptureById(captureId);
+    return {
+      chatId: latest?.telegramChatId ?? fallbackChatId,
+      statusMessageId: latest?.telegramStatusMessageId ?? fallbackMessageId,
+    };
+  }
+
+  function readLatestUserNote(captureId: number, fallback: string | null): string | null {
+    const latest = options.repository.getCaptureById(captureId);
+    return latest ? latest.userNote : fallback;
+  }
+
   async function updateStatusBubble(
-    chatId: number | null,
-    statusMessageId: number | null,
+    captureId: number,
+    fallbackChatId: number | null,
+    fallbackStatusMessageId: number | null,
     text: string,
   ): Promise<void> {
-    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    if (!options.statusReplies) return;
+    const { chatId, statusMessageId } = resolveStatusTarget(
+      captureId,
+      fallbackChatId,
+      fallbackStatusMessageId,
+    );
+    if (chatId === null || statusMessageId === null) return;
     const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
     await handle.update(text);
   }
 
   async function finishStatusBubbleWithBookmark(
-    chatId: number | null,
-    statusMessageId: number | null,
+    captureId: number,
+    fallbackChatId: number | null,
+    fallbackStatusMessageId: number | null,
     bookmark: BookmarkDto,
     headerPrefix?: string,
   ): Promise<void> {
-    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    if (!options.statusReplies) return;
+    const { chatId, statusMessageId } = resolveStatusTarget(
+      captureId,
+      fallbackChatId,
+      fallbackStatusMessageId,
+    );
+    if (chatId === null || statusMessageId === null) return;
     const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
     const card = formatBookmarkCardHtml(bookmark, {
       dashboardBaseUrl: options.dashboardBaseUrl,
@@ -174,14 +206,20 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
   }
 
   async function finishStatusBubbleWithFailure(
-    chatId: number | null,
-    statusMessageId: number | null,
     captureId: number,
+    fallbackChatId: number | null,
+    fallbackStatusMessageId: number | null,
     domain: string | undefined,
     errorCode: string,
     actionableDetail: string,
   ): Promise<void> {
-    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    if (!options.statusReplies) return;
+    const { chatId, statusMessageId } = resolveStatusTarget(
+      captureId,
+      fallbackChatId,
+      fallbackStatusMessageId,
+    );
+    if (chatId === null || statusMessageId === null) return;
     const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
     const card = formatFailedCaptureCardHtml({
       captureId,
@@ -259,11 +297,18 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
   }
 
   async function finishStatusBubbleWithText(
-    chatId: number | null,
-    statusMessageId: number | null,
+    captureId: number,
+    fallbackChatId: number | null,
+    fallbackStatusMessageId: number | null,
     text: string,
   ): Promise<void> {
-    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    if (!options.statusReplies) return;
+    const { chatId, statusMessageId } = resolveStatusTarget(
+      captureId,
+      fallbackChatId,
+      fallbackStatusMessageId,
+    );
+    if (chatId === null || statusMessageId === null) return;
     const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
     await handle.finish(text);
   }
@@ -275,6 +320,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
   ): Promise<boolean> {
     async function emitDismissed(): Promise<boolean> {
       await finishStatusBubbleWithText(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         'Re-extract dismissed: Bookmark was deleted.',
@@ -282,6 +328,9 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'dismissed',
+        kind: 'reextract',
+        targetBookmarkId: claimed.targetBookmarkId,
+        bookmarkId: claimed.targetBookmarkId ?? undefined,
         canonicalUrl: claimed.canonicalUrl,
       });
       return true;
@@ -305,20 +354,35 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'extracting',
-        canonicalUrl: claimed.canonicalUrl,
+        kind: 'reextract',
+        targetBookmarkId: targetBefore.id,
         bookmarkId: targetBefore.id,
+        canonicalUrl: claimed.canonicalUrl,
       });
 
       await updateStatusBubble(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         formatCaptureStageText('extracting', { domain }),
       );
 
-      extracted = await options.extractor.extract({
-        rawUrl: claimed.rawUrl,
-        userNote: targetBefore.userNote,
-      });
+      try {
+        extracted = await options.extractor.extract({
+          rawUrl: claimed.rawUrl,
+          userNote: targetBefore.userNote,
+          signal: extractAbortController?.signal,
+        });
+      } catch (error) {
+        if (extractAbortController?.signal.aborted) {
+          return false;
+        }
+        throw error;
+      }
+
+      if (extractAbortController?.signal.aborted) {
+        return false;
+      }
 
       // Re-check target existence after extraction (could have been hard-deleted in flight)
       const targetAfterExtract = options.repository.getBookmarkById(claimed.targetBookmarkId);
@@ -338,6 +402,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
           return emitDismissed();
         }
         await finishStatusBubbleWithBookmark(
+          claimed.id,
           claimed.telegramChatId,
           claimed.telegramStatusMessageId,
           unchanged.bookmark,
@@ -346,6 +411,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         options.eventBus.emit('bookmark:capture_updated', {
           captureId: claimed.id,
           status: 'completed',
+          kind: 'reextract',
+          targetBookmarkId: unchanged.bookmark.id,
           bookmarkId: unchanged.bookmark.id,
           canonicalUrl: unchanged.bookmark.canonicalUrl,
           upgraded: false,
@@ -364,11 +431,14 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     options.eventBus.emit('bookmark:capture_updated', {
       captureId: claimed.id,
       status: 'summarizing',
-      canonicalUrl: claimed.canonicalUrl,
+      kind: 'reextract',
+      targetBookmarkId: claimed.targetBookmarkId,
       bookmarkId: claimed.targetBookmarkId,
+      canonicalUrl: claimed.canonicalUrl,
     });
 
     await updateStatusBubble(
+      claimed.id,
       claimed.telegramChatId,
       claimed.telegramStatusMessageId,
       formatCaptureStageText('summarizing', { domain }),
@@ -381,7 +451,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         slotWorkerId,
         extracted,
         existingTags,
-        stopController?.signal,
+        sleepAbortController?.signal,
       );
 
       const result = options.repository.completeReextractWithBookmark({
@@ -404,6 +474,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       }
 
       await finishStatusBubbleWithBookmark(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         result.bookmark,
@@ -413,6 +484,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'completed',
+        kind: 'reextract',
+        targetBookmarkId: result.bookmark.id,
         bookmarkId: result.bookmark.id,
         canonicalUrl: result.bookmark.canonicalUrl,
         upgraded: result.kind === 'upgraded',
@@ -420,11 +493,16 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       if (result.kind === 'upgraded') {
         options.eventBus.emit('bookmark:updated', {
           bookmark: result.bookmark,
+          upgraded: true,
+        });
+        options.eventBus.emit('bookmark:tags_updated', {
+          reason: 'reextract_upgraded',
+          bookmarkId: result.bookmark.id,
         });
       }
       return true;
     } catch (error) {
-      if (stopController?.signal.aborted) {
+      if (sleepAbortController?.signal.aborted || extractAbortController?.signal.aborted) {
         return false;
       }
 
@@ -438,9 +516,9 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       );
 
       await finishStatusBubbleWithFailure(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
-        claimed.id,
         domain,
         llmError.code,
         actionableDetail,
@@ -449,6 +527,9 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'failed',
+        kind: 'reextract',
+        targetBookmarkId: claimed.targetBookmarkId,
+        bookmarkId: claimed.targetBookmarkId ?? undefined,
         canonicalUrl: claimed.canonicalUrl,
         errorCode: llmError.code,
       });
@@ -481,23 +562,48 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
 
     if (claimed.extractedPayloadJson) {
       extracted = JSON.parse(claimed.extractedPayloadJson) as ExtractedContent;
+      const latestNote = readLatestUserNote(claimed.id, extracted.userNote);
+      if (latestNote !== extracted.userNote) {
+        extracted = { ...extracted, userNote: latestNote };
+      }
     } else {
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'extracting',
+        kind: 'capture',
+        targetBookmarkId: null,
         canonicalUrl: claimed.canonicalUrl,
       });
 
       await updateStatusBubble(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         formatCaptureStageText('extracting', { domain }),
       );
 
-      extracted = await options.extractor.extract({
-        rawUrl: claimed.rawUrl,
-        userNote: claimed.userNote,
-      });
+      try {
+        extracted = await options.extractor.extract({
+          rawUrl: claimed.rawUrl,
+          userNote: claimed.userNote,
+          signal: extractAbortController?.signal,
+        });
+      } catch (error) {
+        if (extractAbortController?.signal.aborted) {
+          return false;
+        }
+        throw error;
+      }
+
+      if (extractAbortController?.signal.aborted) {
+        return false;
+      }
+
+      // Re-read captures.user_note in case a duplicate forward merged a note while extracting
+      const latestNoteAfterExtract = readLatestUserNote(claimed.id, claimed.userNote);
+      if (latestNoteAfterExtract !== extracted.userNote) {
+        extracted = { ...extracted, userNote: latestNoteAfterExtract };
+      }
 
       // Post-redirect canonical deduplication (ADR-0007)
       const effectiveCanonical = extracted.resolvedCanonicalUrl ?? extracted.canonicalUrl;
@@ -508,12 +614,13 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
           const updated = options.repository.completeCaptureWithExistingBookmark({
             captureId: claimed.id,
             existingBookmarkId: existing.id,
-            additionalUserNote: claimed.userNote,
+            additionalUserNote: latestNoteAfterExtract,
             nowMs: options.clock.now(),
           });
           const noteAdded = updated.userNote !== hadNote;
 
           await finishStatusBubbleWithBookmark(
+            claimed.id,
             claimed.telegramChatId,
             claimed.telegramStatusMessageId,
             updated,
@@ -523,9 +630,16 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
           options.eventBus.emit('bookmark:capture_updated', {
             captureId: claimed.id,
             status: 'completed',
+            kind: 'capture',
+            targetBookmarkId: updated.id,
             bookmarkId: updated.id,
             canonicalUrl: updated.canonicalUrl,
           });
+          if (noteAdded) {
+            options.eventBus.emit('bookmark:updated', {
+              bookmark: updated,
+            });
+          }
           return true;
         }
       }
@@ -541,10 +655,13 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     options.eventBus.emit('bookmark:capture_updated', {
       captureId: claimed.id,
       status: 'summarizing',
+      kind: 'capture',
+      targetBookmarkId: null,
       canonicalUrl: claimed.canonicalUrl,
     });
 
     await updateStatusBubble(
+      claimed.id,
       claimed.telegramChatId,
       claimed.telegramStatusMessageId,
       formatCaptureStageText('summarizing', { domain }),
@@ -557,9 +674,10 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         slotWorkerId,
         extracted,
         existingTags,
-        stopController?.signal,
+        sleepAbortController?.signal,
       );
 
+      const latestNoteBeforePersist = readLatestUserNote(claimed.id, extracted.userNote);
       const persistedCanonical = extracted.resolvedCanonicalUrl ?? extracted.canonicalUrl;
       const savedBookmark = options.repository.completeCaptureWithBookmark({
         captureId: claimed.id,
@@ -570,7 +688,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         platform: extracted.platform,
         title: summaryResult.title,
         summary: summaryResult.summary,
-        userNote: extracted.userNote,
+        userNote: latestNoteBeforePersist,
         author: extracted.author,
         publishedAt: extracted.publishedAt,
         completeness: extracted.completeness,
@@ -581,6 +699,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       });
 
       await finishStatusBubbleWithBookmark(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         savedBookmark,
@@ -589,6 +708,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'completed',
+        kind: 'capture',
+        targetBookmarkId: savedBookmark.id,
         bookmarkId: savedBookmark.id,
         canonicalUrl: savedBookmark.canonicalUrl,
       });
@@ -599,7 +720,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       return true;
     } catch (error) {
       // If shutting down while sleeping/calling LLM, leave row in summarizing for clean startup recovery
-      if (stopController?.signal.aborted) {
+      if (sleepAbortController?.signal.aborted || extractAbortController?.signal.aborted) {
         return false;
       }
 
@@ -613,9 +734,9 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       );
 
       await finishStatusBubbleWithFailure(
+        claimed.id,
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
-        claimed.id,
         domain,
         llmError.code,
         actionableDetail,
@@ -624,6 +745,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'failed',
+        kind: 'capture',
+        targetBookmarkId: null,
         canonicalUrl: claimed.canonicalUrl,
         errorCode: llmError.code,
       });
@@ -696,7 +819,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     start() {
       if (running) return;
       running = true;
-      stopController = new AbortController();
+      sleepAbortController = new AbortController();
+      extractAbortController = new AbortController();
       recoverOnStartup();
       triggerBackgroundPump();
       pollTimer = setInterval(() => {
@@ -708,9 +832,8 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         }, staleLeaseSweepIntervalMs);
       }
     },
-    async stop() {
+    async stop(forceAbortSignal?: AbortSignal) {
       running = false;
-      stopController?.abort();
       if (pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
@@ -719,8 +842,24 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         clearInterval(staleSweepTimer);
         staleSweepTimer = null;
       }
-      await Promise.all([...activeSlotPromises.values()]);
-      stopController = null;
+      const onForceAbort = () => {
+        sleepAbortController?.abort(forceAbortSignal?.reason);
+        extractAbortController?.abort(forceAbortSignal?.reason);
+      };
+      if (forceAbortSignal) {
+        if (forceAbortSignal.aborted) {
+          onForceAbort();
+        } else {
+          forceAbortSignal.addEventListener('abort', onForceAbort, { once: true });
+        }
+      }
+      try {
+        await Promise.all([...activeSlotPromises.values()]);
+      } finally {
+        forceAbortSignal?.removeEventListener('abort', onForceAbort);
+        sleepAbortController = null;
+        extractAbortController = null;
+      }
     },
   };
 }

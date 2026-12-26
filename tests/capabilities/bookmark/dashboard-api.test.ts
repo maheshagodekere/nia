@@ -406,7 +406,21 @@ describe('Tag Dashboard HTTP API (/api/bookmarks/*)', () => {
     };
     expect(ftsRenamed.items.map((b) => b.id)).toEqual([bm1.id]);
 
-    // Merging #agentic-systems into existing #agents without confirmation returns 409
+    // Merging #agentic-systems into existing #agents without confirmMerge (omitted) fails closed with 409
+    const omittedConfirmMergeRes = await app.request(`/api/bookmarks/tags/${aiAgentsTag.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'agents' }),
+    });
+    expect(omittedConfirmMergeRes.status).toBe(409);
+    const omittedBody = (await omittedConfirmMergeRes.json()) as {
+      error: string;
+      targetTag?: { id: number; name: string };
+    };
+    expect(omittedBody.error).toBe('merge_confirmation_required');
+    expect(omittedBody.targetTag).toEqual({ id: agentsTag.id, name: 'agents' });
+
+    // Merging #agentic-systems into existing #agents with confirmMerge: false also returns 409
     const unconfirmedMergeRes = await app.request(`/api/bookmarks/tags/${aiAgentsTag.id}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

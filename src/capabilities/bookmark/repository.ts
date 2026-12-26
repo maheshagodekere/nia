@@ -161,7 +161,11 @@ export interface BookmarkRepository {
   findActiveCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
   findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
   listFailedCaptures(): CaptureRow[];
-  setCaptureStatusMessageId(captureId: number, statusMessageId: number, nowMs: number): void;
+  setCaptureStatusMessageId(
+    captureId: number,
+    statusMessageId: number,
+    nowMs: number,
+  ): CaptureRow | null;
   claimNextCapture(workerId: string, nowMs: number, leaseDurationMs?: number): CaptureRow | null;
   renewCaptureLease(
     captureId: number,
@@ -489,14 +493,23 @@ export function createBookmarkRepository(
         .all();
     },
 
-    setCaptureStatusMessageId(captureId: number, statusMessageId: number, nowMs: number): void {
-      db.update(captures)
-        .set({
-          telegramStatusMessageId: statusMessageId,
-          updatedAt: nowMs,
-        })
-        .where(eq(captures.id, captureId))
-        .run();
+    setCaptureStatusMessageId(
+      captureId: number,
+      statusMessageId: number,
+      nowMs: number,
+    ): CaptureRow | null {
+      return runInImmediateTransaction(() => {
+        const updated = db
+          .update(captures)
+          .set({
+            telegramStatusMessageId: statusMessageId,
+            updatedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+        return updated ?? null;
+      });
     },
 
     claimNextCapture(
@@ -691,6 +704,16 @@ export function createBookmarkRepository(
 
     completeCaptureWithBookmark(input: CompleteCaptureWithBookmarkInput): BookmarkDto {
       return runInImmediateTransaction(() => {
+        const currentCapture = db
+          .select({ userNote: captures.userNote })
+          .from(captures)
+          .where(eq(captures.id, input.captureId))
+          .get();
+        const effectiveUserNote = mergeDistinctUserNote(
+          input.userNote,
+          currentCapture?.userNote ?? null,
+        ).merged;
+
         const existing = db
           .select()
           .from(bookmarks)
@@ -700,7 +723,7 @@ export function createBookmarkRepository(
         let bookmarkId: number;
 
         if (existing) {
-          const { merged } = mergeDistinctUserNote(existing.userNote, input.userNote);
+          const { merged } = mergeDistinctUserNote(existing.userNote, effectiveUserNote);
           db.update(bookmarks)
             .set({
               userNote: merged,
@@ -720,7 +743,7 @@ export function createBookmarkRepository(
               platform: input.platform,
               title: input.title,
               summary: input.summary,
-              userNote: input.userNote,
+              userNote: effectiveUserNote,
               author: input.author,
               publishedAt: input.publishedAt,
               completeness: input.completeness,
@@ -792,9 +815,19 @@ export function createBookmarkRepository(
           throw new Error(`Bookmark ${input.existingBookmarkId} not found`);
         }
 
+        const currentCapture = db
+          .select({ userNote: captures.userNote })
+          .from(captures)
+          .where(eq(captures.id, input.captureId))
+          .get();
+        const combinedAdditional = mergeDistinctUserNote(
+          input.additionalUserNote,
+          currentCapture?.userNote ?? null,
+        ).merged;
+
         const { merged, added } = mergeDistinctUserNote(
           existing.userNote,
-          input.additionalUserNote,
+          combinedAdditional,
         );
         if (added) {
           db.update(bookmarks)

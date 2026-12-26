@@ -2,6 +2,7 @@ import {
   GoogleGenAI,
   ThinkingLevel,
   type GenerateContentParameters,
+  type ThinkingConfig,
 } from '@google/genai';
 import { z } from 'zod';
 import { DEFAULT_LLM_MODEL, type AssistantShellConfig } from './config.js';
@@ -58,6 +59,36 @@ const THINKING_LEVEL_MAP: Record<LlmThinkingLevelName, ThinkingLevel> = {
   medium: ThinkingLevel.MEDIUM,
   high: ThinkingLevel.HIGH,
 };
+
+/**
+ * Gemini 2.5 models (`gemini-2.5-*`) accept `thinkingBudget` (tokens; 0 = off/minimal)
+ * and reject Gemini-3-only `thinkingLevel` with HTTP 400 INVALID_ARGUMENT.
+ */
+const GEMINI_25_THINKING_BUDGET_MAP: Record<LlmThinkingLevelName, number> = {
+  minimal: 0,
+  low: 1024,
+  medium: 4096,
+  high: 8192,
+};
+
+export function isGemini25Model(model: string): boolean {
+  const normalized = model.trim().replace(/^models\//i, '');
+  return /^gemini-2\.5(?:-|$)/i.test(normalized);
+}
+
+export function buildThinkingConfigForModel(
+  model: string,
+  level: LlmThinkingLevelName,
+): ThinkingConfig {
+  if (isGemini25Model(model)) {
+    return {
+      thinkingBudget: GEMINI_25_THINKING_BUDGET_MAP[level],
+    };
+  }
+  return {
+    thinkingLevel: THINKING_LEVEL_MAP[level],
+  };
+}
 
 const SAFETY_FINISH_REASONS = new Set([
   'SAFETY',
@@ -233,7 +264,7 @@ function classifyGeminiTransportError(
 
 export class GeminiLlmClient implements LlmClient {
   private readonly model: string;
-  private readonly thinkingLevel: ThinkingLevel;
+  private readonly thinkingConfig: ThinkingConfig;
   private readonly defaultTimeoutMs: number;
   private readonly generateContentFn: GeminiGenerateContentFn;
   private readonly scheduleTimeout: TimeoutScheduler;
@@ -249,7 +280,10 @@ export class GeminiLlmClient implements LlmClient {
     }
 
     this.model = options.model?.trim() || DEFAULT_LLM_MODEL;
-    this.thinkingLevel = THINKING_LEVEL_MAP[options.thinkingLevel ?? 'minimal'];
+    this.thinkingConfig = buildThinkingConfigForModel(
+      this.model,
+      options.thinkingLevel ?? 'minimal',
+    );
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.scheduleTimeout = options.scheduleTimeout ?? defaultScheduleTimeout;
 
@@ -312,9 +346,7 @@ export class GeminiLlmClient implements LlmClient {
         systemInstruction: request.systemPrompt,
         responseMimeType: 'application/json',
         responseJsonSchema,
-        thinkingConfig: {
-          thinkingLevel: this.thinkingLevel,
-        },
+        thinkingConfig: this.thinkingConfig,
         abortSignal: controller.signal,
       },
     };

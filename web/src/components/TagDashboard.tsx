@@ -119,6 +119,10 @@ export const TagDashboard: React.FC = () => {
     debouncedQuery,
     sortOrder,
   };
+  const bookmarksRef = useRef(bookmarks);
+  bookmarksRef.current = bookmarks;
+  const focusedBookmarkRef = useRef(focusedBookmark);
+  focusedBookmarkRef.current = focusedBookmark;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -383,6 +387,18 @@ export const TagDashboard: React.FC = () => {
         const updated = data.bookmark;
         if (!updated) return;
 
+        const previous =
+          bookmarksRef.current.find((item) => item.id === updated.id) ??
+          (focusedBookmarkRef.current?.id === updated.id ? focusedBookmarkRef.current : null);
+
+        if (previous && previous.completeness !== updated.completeness) {
+          setCompletenessCounts((prev) => ({
+            ...prev,
+            [previous.completeness]: Math.max(0, prev[previous.completeness] - 1),
+            [updated.completeness]: prev[updated.completeness] + 1,
+          }));
+        }
+
         setBookmarks((prev) =>
           prev.map((item) => (item.id === updated.id ? updated : item)),
         );
@@ -395,6 +411,7 @@ export const TagDashboard: React.FC = () => {
         });
 
         if (data.upgraded) {
+          void refreshSidebarMeta();
           showToast(
             `Re-extract upgraded Bookmark to ${COMPLETENESS_DISPLAY[updated.completeness]}`,
           );

@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  defaultVerifyGeminiConfig,
+  defaultVerifyTelegramToken,
   parseTailscaleStatusJson,
   runSetupWizard,
   type SetupWizardPorts,
@@ -262,5 +264,31 @@ describe('Interactive SSH CLI setup wizard (runSetupWizard)', () => {
     expect(badLlmResult.error).toContain('LLM_MODEL');
     expect(fs.existsSync(envFilePath)).toBe(false);
     expect(output.join('\n')).not.toContain(badKey);
+  });
+
+  it('redacts TELEGRAM_BOT_TOKEN and GEMINI_API_KEY from fetch failure error messages', async () => {
+    const secretToken = '987654321:AA_SUPER_SECRET_BOT_TOKEN_99';
+    const tgResult = await defaultVerifyTelegramToken(secretToken, async () => {
+      throw new Error(
+        `request to https://api.telegram.org/bot${encodeURIComponent(secretToken)}/getMe failed (ECONNREFUSED)`,
+      );
+    });
+    expect(tgResult.ok).toBe(false);
+    expect(tgResult.error).toBeDefined();
+    expect(tgResult.error).not.toContain(secretToken);
+    expect(tgResult.error).not.toContain(encodeURIComponent(secretToken));
+    expect(tgResult.error).toContain('[REDACTED]');
+
+    const secretApiKey = 'AIzaSy_SUPER_SECRET_KEY_1234567890';
+    const geminiResult = await defaultVerifyGeminiConfig(
+      { apiKey: secretApiKey, model: 'gemini-2.5-flash' },
+      async () => {
+        throw new Error(`network failure using key ${secretApiKey}`);
+      },
+    );
+    expect(geminiResult.ok).toBe(false);
+    expect(geminiResult.error).toBeDefined();
+    expect(geminiResult.error).not.toContain(secretApiKey);
+    expect(geminiResult.error).toContain('[REDACTED]');
   });
 });

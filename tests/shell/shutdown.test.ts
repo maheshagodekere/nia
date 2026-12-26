@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBookmarkCapability } from '../../src/capabilities/bookmark/index.js';
 import { openDatabase } from '../../src/db/index.js';
 import { captures } from '../../src/db/schema.js';
+import { createAssistantShell } from '../../src/shell/assistant-shell.js';
 import { FakeLlmClient } from '../../src/shell/llm.js';
 import { createShellLogger } from '../../src/shell/logger.js';
-import { createAssistantShell } from '../../src/shell/runtime.js';
 import {
   createShutdownCoordinator,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
@@ -224,24 +225,41 @@ describe('Assistant Shell graceful shutdown coordinator', () => {
         summary: 'Completed cleanly during graceful shutdown.',
         tags: ['shutdown'],
       })),
-      extractionPorts: {
-        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-        httpFetch: async () => {
-          resolveFetchStarted();
-          await fetchGate;
-          return {
-            status: 200,
-            headers: { 'content-type': 'text/html; charset=utf-8' },
-            body: '<!doctype html><html><head><title>Drained</title></head><body><article><p>Enough article content to exceed two hundred characters so that Stage 2 extraction produces a Full Bookmark cleanly before shutdown finishes draining.</p></article></body></html>',
-          };
-        },
-      },
+      capabilities: (ctx) => [
+        createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          extractionPorts: {
+            dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+            httpFetch: async () => {
+              resolveFetchStarted();
+              await fetchGate;
+              return {
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=utf-8' },
+                body: '<!doctype html><html><head><title>Drained</title></head><body><article><p>Enough article content to exceed two hundred characters so that Stage 2 extraction produces a Full Bookmark cleanly before shutdown finishes draining.</p></article></body></html>',
+              };
+            },
+          },
+          autoStartWorker: true,
+          onOpsAlert: ctx.recordOpsAlert,
+        }),
+      ],
       sseHeartbeatMs: 0,
-      autoStartWorkers: true,
       drainTimeoutMs: 5_000,
-      closeBrowser: async () => {
-        browserClosed = true;
-      },
+      cleanupHooks: [
+        {
+          name: 'playwright-browser',
+          run: async () => {
+            browserClosed = true;
+          },
+        },
+      ],
     });
 
     await shell.start();
@@ -333,6 +351,7 @@ describe('Assistant Shell graceful shutdown coordinator', () => {
     });
 
     let childReaped = false;
+    let extractorSignalAborted = false;
     const shell = createAssistantShell({
       db: testDb.db,
       sqlite: testDb.sqlite,
@@ -343,17 +362,36 @@ describe('Assistant Shell graceful shutdown coordinator', () => {
         summary: 'Should not finish',
         tags: ['test'],
       })),
-      extractionPorts: {
-        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-        httpFetch: async () => {
-          resolveFetchStarted();
-          return new Promise<never>(() => {
-            // Hung upstream fetch exceeding drainTimeoutMs
-          });
-        },
-      },
+      capabilities: (ctx) => [
+        createBookmarkCapability({
+          db: ctx.db,
+          sqlite: ctx.sqlite,
+          llm: ctx.llm,
+          eventBus: ctx.eventBus,
+          telegram: ctx.telegram,
+          statusReplies: ctx.statusReplies,
+          clock: ctx.clock,
+          extractionPorts: {
+            dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+            httpFetch: async (_url, opts) => {
+              resolveFetchStarted();
+              return new Promise<never>((_resolve, reject) => {
+                opts?.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    extractorSignalAborted = true;
+                    reject(new DOMException('Aborted', 'AbortError'));
+                  },
+                  { once: true },
+                );
+              });
+            },
+          },
+          autoStartWorker: true,
+          onOpsAlert: ctx.recordOpsAlert,
+        }),
+      ],
       sseHeartbeatMs: 0,
-      autoStartWorkers: true,
       drainTimeoutMs: 40,
     });
 
@@ -368,6 +406,7 @@ describe('Assistant Shell graceful shutdown coordinator', () => {
 
     expect(longPollAborted).toBe(true);
     expect(report.drainTimedOut).toBe(true);
+    expect(extractorSignalAborted).toBe(true);
     expect(childReaped).toBe(true);
     expect(report.walCheckpointRan).toBe(true);
     expect(report.sqliteClosed).toBe(true);

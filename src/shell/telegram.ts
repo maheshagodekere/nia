@@ -8,27 +8,14 @@ import {
   type CapabilityCommand,
 } from './capability.js';
 import { systemClock, type Clock } from './clock.js';
-import { createSecretRedactor, type SecretRedactor } from './logger.js';
+import {
+  createSecretRedactor,
+  createShellLogger,
+  type SecretRedactor,
+  type ShellLogger,
+} from './logger.js';
 
 export const TELEGRAM_LAST_UPDATE_ID_KEY = 'telegram.last_update_id';
-
-export interface TelegramLogger {
-  info(message: string, meta?: Record<string, unknown>): void;
-  warn(message: string, meta?: Record<string, unknown>): void;
-  error(message: string, meta?: Record<string, unknown>): void;
-}
-
-export const defaultTelegramLogger: TelegramLogger = {
-  info(message, meta) {
-    console.info(meta ? `${message} ${JSON.stringify(meta)}` : message);
-  },
-  warn(message, meta) {
-    console.warn(meta ? `${message} ${JSON.stringify(meta)}` : message);
-  },
-  error(message, meta) {
-    console.error(meta ? `${message} ${JSON.stringify(meta)}` : message);
-  },
-};
 
 export interface TelegramUser {
   readonly id: number;
@@ -402,7 +389,7 @@ export interface TelegramPollerOptions {
   readonly allowedUserId: number;
   readonly dashboardBaseUrl?: string;
   readonly clock?: Clock;
-  readonly logger?: TelegramLogger;
+  readonly logger?: ShellLogger;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly pollTimeoutSeconds?: number;
   readonly onPollError?: (event: TelegramPollErrorEvent) => void;
@@ -447,7 +434,7 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
   validateCapabilities(options.capabilities);
 
   const clock = options.clock ?? systemClock;
-  const logger = options.logger ?? defaultTelegramLogger;
+  const logger = options.logger ?? createShellLogger({ level: 'silent' });
   const sleep = options.sleep ?? defaultAbortableSleep;
   const statusReplies =
     options.statusReplies ?? createTelegramStatusReplyFactory(options.telegram);
@@ -515,23 +502,32 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
 
   function logUnauthorizedUpdate(update: TelegramUpdate): void {
     if (update.message) {
-      logger.warn('Ignored unauthorized Telegram message', {
-        updateId: update.update_id,
-        chatId: update.message.chat.id,
-        chatType: update.message.chat.type,
-        fromId: update.message.from?.id ?? null,
-      });
+      logger.warn(
+        {
+          updateId: update.update_id,
+          chatId: update.message.chat.id,
+          chatType: update.message.chat.type,
+          fromId: update.message.from?.id ?? null,
+        },
+        'Ignored unauthorized Telegram message',
+      );
     } else if (update.callback_query) {
-      logger.warn('Ignored unauthorized Telegram callback_query', {
-        updateId: update.update_id,
-        chatId: update.callback_query.message?.chat.id ?? null,
-        chatType: update.callback_query.message?.chat.type ?? null,
-        fromId: update.callback_query.from.id,
-      });
+      logger.warn(
+        {
+          updateId: update.update_id,
+          chatId: update.callback_query.message?.chat.id ?? null,
+          chatType: update.callback_query.message?.chat.type ?? null,
+          fromId: update.callback_query.from.id,
+        },
+        'Ignored unauthorized Telegram callback_query',
+      );
     } else {
-      logger.warn('Ignored unsupported Telegram update', {
-        updateId: update.update_id,
-      });
+      logger.warn(
+        {
+          updateId: update.update_id,
+        },
+        'Ignored unsupported Telegram update',
+      );
     }
   }
 
@@ -804,19 +800,22 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
             if (error instanceof TelegramApiError && error.status === 409) {
               const backoffMs = Math.min(30_000, 5_000 * 2 ** Math.max(0, conflictStreak - 1));
               logger.error(
-                'Telegram getUpdates 409 Conflict — another bot poller or webhook is active; backing off',
                 {
                   status: 409,
                   description: error.description,
                   conflictStreak,
                   backoffMs,
                 },
+                'Telegram getUpdates 409 Conflict — another bot poller or webhook is active; backing off',
               );
               await sleep(backoffMs, signal);
             } else {
-              logger.warn('Telegram getUpdates transient error; retrying after backoff', {
-                error: error instanceof Error ? error.message : String(error),
-              });
+              logger.warn(
+                {
+                  error: error instanceof Error ? error.message : String(error),
+                },
+                'Telegram getUpdates transient error; retrying after backoff',
+              );
               await sleep(1_000, signal);
             }
           }

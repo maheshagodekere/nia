@@ -333,4 +333,41 @@ describe('Telegram 4-tier coalesced outbound pacer', () => {
       await harness.cleanup();
     }
   });
+
+  it('settles pending queued promises cleanly on pacer.stop() so shutdown never hangs', async () => {
+    const clock = new FakeClock(7_000_000);
+    const scheduler = new FakeScheduler(clock);
+    const baseFake = new FakeTelegramApiClient();
+
+    const pacer = createTelegramPacer({
+      telegram: baseFake,
+      clock,
+      scheduler,
+      burst: 1,
+      ratePerSecond: 1,
+    });
+
+    // First message consumes the single burst token immediately
+    await pacer.sendMessage({ chat_id: 77, text: 'first' }, PacerPriority.FINAL_CARD);
+    // Subsequent operations sit queued waiting for token refill
+    const pendingSend = pacer.sendMessage(
+      { chat_id: 77, text: 'second-queued' },
+      PacerPriority.FINAL_CARD,
+    );
+    const pendingFinish = pacer.finishMessageEdit({
+      chat_id: 77,
+      message_id: 100,
+      text: 'final-queued',
+    });
+
+    expect(pacer.pendingCount(77)).toBe(2);
+    pacer.stop();
+    expect(pacer.pendingCount(77)).toBe(0);
+
+    await expect(pendingSend).rejects.toThrow(/stopped/i);
+    await expect(pendingFinish).rejects.toThrow(/stopped/i);
+    await expect(
+      pacer.sendMessage({ chat_id: 77, text: 'after-stop' }, PacerPriority.INTERACTIVE),
+    ).rejects.toThrow(/stopped/i);
+  });
 });

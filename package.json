@@ -15,6 +15,7 @@
     "build:web": "vite build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "tsx tests/e2e/dashboard-smoke.ts",
     "smoke:extract": "tsx scripts/smoke-extract.ts",
     "db:generate": "drizzle-kit generate",
     "setup": "tsx src/cli/setup.ts",
@@ -30,6 +31,7 @@
     "drizzle-orm": "^0.44.0",
     "hono": "^4.7.0",
     "linkedom": "^0.18.15",
+    "playwright-core": "^1.66.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zod": "^4.0.0"

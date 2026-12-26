@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { createBookmarkCapability } from './capabilities/bookmark/index.js';
 import { openDatabase } from './db/index.js';
 import { runMigrationsWithPreBackup } from './db/pre-migration-backup.js';
+import { createAssistantShell } from './shell/assistant-shell.js';
 import { assertLoopbackHost } from './shell/auth.js';
 import { loadConfigOrExit } from './shell/config.js';
 import { createLlmClientFromConfig } from './shell/gemini-llm.js';
 import { createShellLogger } from './shell/logger.js';
-import { createAssistantShell } from './shell/runtime.js';
 import { HttpTelegramApiClient } from './shell/telegram.js';
 
 const DEFAULT_STATIC_DIR = path.resolve(
@@ -40,6 +41,19 @@ async function main(): Promise<void> {
     dashboardBaseUrl: config.dashboardBaseUrl,
     telegram,
     llm,
+    capabilities: (ctx) => [
+      createBookmarkCapability({
+        db: ctx.db,
+        sqlite: ctx.sqlite,
+        llm: ctx.llm,
+        eventBus: ctx.eventBus,
+        telegram: ctx.telegram,
+        statusReplies: ctx.statusReplies,
+        clock: ctx.clock,
+        dashboardBaseUrl: ctx.dashboardBaseUrl,
+        onOpsAlert: ctx.recordOpsAlert,
+      }),
+    ],
     staticDir,
     logger,
     auth: {

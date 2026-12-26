@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { verifyAndRebuildBookmarksAfterRestore } from '../../src/capabilities/bookmark/restore.js';
 import { bookmarks, bookmarkTags, tags } from '../../src/db/schema.js';
 import { runOnlineBackup } from '../../src/shell/backup.js';
 import { restoreDatabaseFromSnapshot } from '../../src/shell/restore.js';
@@ -114,12 +115,13 @@ describe('Verified SQLite restore (restoreDatabaseFromSnapshot)', () => {
       snapshotPath: backup.archivePath!,
       targetDbPath,
       now: () => new Date(nowMs + 60_000),
+      afterRestore: verifyAndRebuildBookmarksAfterRestore,
     });
 
     expect(restored.integrityOk).toBe(true);
-    expect(restored.bookmarkCount).toBe(2);
-    expect(restored.tagCount).toBe(3);
-    expect(restored.ftsRebuilt).toBe(true);
+    expect(restored.postRestore.bookmarkCount).toBe(2);
+    expect(restored.postRestore.tagCount).toBe(3);
+    expect(restored.postRestore.ftsRebuilt).toBe(true);
     expect(restored.quarantineDir).not.toBeNull();
     expect([...restored.quarantinedFiles].sort()).toEqual(['nia.db', 'nia.db-shm', 'nia.db-wal']);
 
@@ -170,5 +172,37 @@ describe('Verified SQLite restore (restoreDatabaseFromSnapshot)', () => {
     expect(fs.readFileSync(targetDbPath, 'utf-8')).toBe('EXISTING_LIVE_DB');
     expect(fs.readdirSync(workDir).filter((f) => f.startsWith('quarantine-'))).toEqual([]);
     expect(fs.readdirSync(workDir).filter((f) => f.includes('.restore-tmp'))).toEqual([]);
+  });
+
+  it('restores a generic SQLite database without Bookmark tables or afterRestore hook (ADR-0003 isolation)', async () => {
+    const workDir = makeTempDir('nia-restore-generic-');
+    const srcPath = path.join(workDir, 'generic-src.db');
+    const targetPath = path.join(workDir, 'generic-target.db');
+
+    const src = new Database(srcPath);
+    try {
+      src.exec('CREATE TABLE shell_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+      src.exec("INSERT INTO shell_state VALUES ('k', 'v', 1)");
+    } finally {
+      src.close();
+    }
+
+    const restored = await restoreDatabaseFromSnapshot({
+      snapshotPath: srcPath,
+      targetDbPath: targetPath,
+    });
+
+    expect(restored.integrityOk).toBe(true);
+    expect(restored.postRestore).toBeUndefined();
+
+    const verify = new Database(targetPath, { readonly: true });
+    try {
+      const row = verify.prepare("SELECT value FROM shell_state WHERE key = 'k'").get() as {
+        value: string;
+      };
+      expect(row.value).toBe('v');
+    } finally {
+      verify.close();
+    }
   });
 });

@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
+import { applyConnectionPragmas } from '../db/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -85,7 +86,7 @@ function upsertShellState(dbPath: string, entries: ReadonlyArray<readonly [strin
   let sqlite: Database.Database | undefined;
   try {
     sqlite = new Database(dbPath);
-    sqlite.pragma('busy_timeout = 5000');
+    applyConnectionPragmas(sqlite);
     const hasTable = sqlite
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shell_state'")
       .get();

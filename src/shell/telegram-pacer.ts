@@ -266,6 +266,9 @@ export function createTelegramPacer(options: TelegramPacerOptions): TelegramPace
     priority: PacerPriorityValue,
     fn: () => Promise<T>,
   ): Promise<T> {
+    if (stopped) {
+      return Promise.reject(new Error('Telegram pacer stopped'));
+    }
     const state = getOrCreateChat(chatId);
     return new Promise<T>((resolve, reject) => {
       const task: QueuedTask = {
@@ -318,6 +321,9 @@ export function createTelegramPacer(options: TelegramPacerOptions): TelegramPace
   }
 
   function scheduleStageEdit(params: TelegramEditMessageTextParams): Promise<void> {
+    if (stopped) {
+      return Promise.reject(new Error('Telegram pacer stopped'));
+    }
     const state = getOrCreateChat(params.chat_id);
     const key = messageKey(params.chat_id, params.message_id);
     const nowMs = clock.now();
@@ -529,12 +535,19 @@ export function createTelegramPacer(options: TelegramPacerOptions): TelegramPace
     },
     stop(): void {
       stopped = true;
+      const stopError = new Error('Telegram pacer stopped');
       for (const state of chats.values()) {
         clearChatTimer(state);
-        for (const task of state.queue) {
-          task.cancelled = true;
-        }
+        const pending = state.queue;
         state.queue = [];
+        for (const task of pending) {
+          task.cancelled = true;
+          const resolvers = task.resolvers;
+          task.resolvers = [];
+          for (const r of resolvers) {
+            r.reject(stopError);
+          }
+        }
       }
     },
   };

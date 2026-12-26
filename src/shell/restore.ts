@@ -3,24 +3,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
-import { rebuildBookmarksFts } from '../db/fts.js';
-import { openDatabase } from '../db/index.js';
+import type Database from 'better-sqlite3';
+import { openDatabase, type NiaDatabase } from '../db/index.js';
 import { verifySqliteIntegrity } from './backup.js';
 
-export interface RestoreOptions {
+export interface RestorePostHookContext {
+  readonly db: NiaDatabase;
+  readonly sqlite: Database.Database;
+}
+
+export interface RestoreOptions<TPostRestore = undefined> {
   readonly snapshotPath: string;
   readonly targetDbPath: string;
   readonly now?: () => Date;
+  /**
+   * Optional Capability-supplied post-restore verification/rebuild hook (ADR-0003).
+   * Runs on the staged snapshot before WAL truncation, post-hook integrity check, and atomic swap.
+   */
+  readonly afterRestore?: (
+    context: RestorePostHookContext,
+  ) => TPostRestore | Promise<TPostRestore>;
 }
 
-export interface RestoreResult {
+export interface RestoreResult<TPostRestore = undefined> {
   readonly restoredPath: string;
   readonly quarantineDir: string | null;
   readonly quarantinedFiles: readonly string[];
   readonly integrityOk: boolean;
-  readonly bookmarkCount: number;
-  readonly tagCount: number;
-  readonly ftsRebuilt: boolean;
+  readonly postRestore: TPostRestore;
 }
 
 function pad2(n: number): string {
@@ -44,7 +54,9 @@ async function stageSnapshotToTempFile(snapshotPath: string, tempDbPath: string)
   }
 }
 
-export async function restoreDatabaseFromSnapshot(options: RestoreOptions): Promise<RestoreResult> {
+export async function restoreDatabaseFromSnapshot<TPostRestore = undefined>(
+  options: RestoreOptions<TPostRestore>,
+): Promise<RestoreResult<TPostRestore>> {
   const resolvedSnapshot = path.resolve(options.snapshotPath);
   const resolvedTarget = path.resolve(options.targetDbPath);
   const targetDir = path.dirname(resolvedTarget);
@@ -67,45 +79,15 @@ export async function restoreDatabaseFromSnapshot(options: RestoreOptions): Prom
       throw new Error(`Snapshot integrity_check failed: ${integrity.details.join('; ')}`);
     }
 
-    let ftsRebuilt = false;
-    let bookmarkCount = 0;
-    let tagCount = 0;
+    let postRestore = undefined as TPostRestore;
 
     const stagedHandle = openDatabase(tempDbPath);
     try {
-      const hasBookmarks = Boolean(
-        stagedHandle.sqlite
-          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmarks'")
-          .get(),
-      );
-      const hasTags = Boolean(
-        stagedHandle.sqlite
-          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tags'")
-          .get(),
-      );
-      const hasFts = Boolean(
-        stagedHandle.sqlite
-          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmarks_fts'")
-          .get(),
-      );
-
-      if (hasBookmarks && hasFts) {
-        rebuildBookmarksFts(stagedHandle.db);
-        ftsRebuilt = true;
-      }
-
-      if (hasBookmarks) {
-        const row = stagedHandle.sqlite
-          .prepare('SELECT COUNT(*) AS count FROM bookmarks')
-          .get() as { count: number };
-        bookmarkCount = Number(row.count);
-      }
-
-      if (hasTags) {
-        const row = stagedHandle.sqlite
-          .prepare('SELECT COUNT(*) AS count FROM tags')
-          .get() as { count: number };
-        tagCount = Number(row.count);
+      if (options.afterRestore) {
+        postRestore = await options.afterRestore({
+          db: stagedHandle.db,
+          sqlite: stagedHandle.sqlite,
+        });
       }
 
       stagedHandle.sqlite.pragma('wal_checkpoint(TRUNCATE)');
@@ -118,7 +100,7 @@ export async function restoreDatabaseFromSnapshot(options: RestoreOptions): Prom
     fs.rmSync(`${tempDbPath}-wal`, { force: true });
     fs.rmSync(`${tempDbPath}-shm`, { force: true });
 
-    // Re-verify integrity after FTS rebuild before touching live DB
+    // Re-verify integrity after post-restore hooks before touching live DB
     const postRebuildIntegrity = verifySqliteIntegrity(tempDbPath);
     if (!postRebuildIntegrity.ok) {
       throw new Error(
@@ -152,9 +134,7 @@ export async function restoreDatabaseFromSnapshot(options: RestoreOptions): Prom
       quarantineDir,
       quarantinedFiles,
       integrityOk: true,
-      bookmarkCount,
-      tagCount,
-      ftsRebuilt,
+      postRestore,
     };
   } finally {
     fs.rmSync(tempDbPath, { force: true });

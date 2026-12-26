@@ -87,10 +87,12 @@ export const defaultSubprocessRunner: SubprocessRunner = (
   options,
 ): Promise<SubprocessResult> => {
   const timeoutMs = options?.timeoutMs ?? YTDLP_TIMEOUT_MS;
+  const useProcessGroup = process.platform !== 'win32';
   return new Promise((resolve) => {
     const proc = spawn(command, [...args], {
       cwd: options?.cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: useProcessGroup,
     });
 
     let stdout = '';
@@ -98,6 +100,14 @@ export const defaultSubprocessRunner: SubprocessRunner = (
     let settled = false;
 
     const killProc = () => {
+      if (useProcessGroup && proc.pid !== undefined) {
+        try {
+          process.kill(-proc.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Process group already exited or inaccessible; fall back to direct kill
+        }
+      }
       try {
         proc.kill('SIGKILL');
       } catch {

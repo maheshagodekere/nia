@@ -1,3 +1,4 @@
+import { verifyAndRebuildBookmarksAfterRestore } from '../capabilities/bookmark/restore.js';
 import { restoreDatabaseFromSnapshot } from '../shell/restore.js';
 
 function parseArgValue(args: readonly string[], flag: string): string | undefined {
@@ -24,6 +25,7 @@ async function main(): Promise<void> {
     const result = await restoreDatabaseFromSnapshot({
       snapshotPath,
       targetDbPath,
+      afterRestore: verifyAndRebuildBookmarksAfterRestore,
     });
 
     process.stdout.write(
@@ -33,9 +35,9 @@ async function main(): Promise<void> {
         quarantineDir: result.quarantineDir,
         quarantinedFiles: result.quarantinedFiles,
         integrityOk: result.integrityOk,
-        bookmarkCount: result.bookmarkCount,
-        tagCount: result.tagCount,
-        ftsRebuilt: result.ftsRebuilt,
+        bookmarkCount: result.postRestore.bookmarkCount,
+        tagCount: result.postRestore.tagCount,
+        ftsRebuilt: result.postRestore.ftsRebuilt,
       })}\n`,
     );
   } catch (err) {

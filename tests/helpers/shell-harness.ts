@@ -6,25 +6,29 @@ import type {
   PlatformExtractorAdapter,
   SubprocessRunner,
 } from '../../src/capabilities/bookmark/extractor.js';
+import {
+  createBookmarkCapability,
+  type BookmarkCapabilityInstance,
+} from '../../src/capabilities/bookmark/index.js';
 import type { RandomFn } from '../../src/capabilities/bookmark/worker.js';
 import type { DnsLookup } from '../../src/capabilities/bookmark/url.js';
 import type { NiaDatabase } from '../../src/db/index.js';
+import {
+  createAssistantShell,
+  type AssistantShell,
+  type AssistantShellOpsOptions,
+} from '../../src/shell/assistant-shell.js';
 import type { ShellAuthOptions } from '../../src/shell/auth.js';
 import type { Capability, CapabilityCommand } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { FakeLlmClient, type FakeLlmHandler, type LlmClient } from '../../src/shell/llm.js';
-import {
-  createAssistantShell,
-  type AssistantShellOpsOptions,
-  type AssistantShellRuntime,
-} from '../../src/shell/runtime.js';
+import type { ShellLogger } from '../../src/shell/logger.js';
 import type { TelegramPacerOptions } from '../../src/shell/telegram-pacer.js';
 import type {
   TelegramAnswerCallbackQueryParams,
   TelegramApiClient,
   TelegramEditMessageTextParams,
   TelegramGetUpdatesParams,
-  TelegramLogger,
   TelegramMessage,
   TelegramMessageEntity,
   TelegramSendMessageParams,
@@ -140,10 +144,15 @@ export interface ShellTestHarnessOptions {
   readonly extraCapabilities?: readonly Capability[];
   readonly staticDir?: string;
   readonly telegramPacer?: Omit<TelegramPacerOptions, 'telegram'> | false;
-  readonly telegramLogger?: TelegramLogger;
+  readonly logger?: ShellLogger;
   readonly random?: RandomFn;
   readonly auth?: ShellAuthOptions;
   readonly ops?: AssistantShellOpsOptions;
+}
+
+export interface ShellTestHarnessShell extends AssistantShell {
+  readonly bookmarkCapability: BookmarkCapabilityInstance;
+  drainCaptures(): Promise<number>;
 }
 
 export interface ShellTestHarness {
@@ -154,7 +163,8 @@ export interface ShellTestHarness {
   readonly telegram: FakeTelegramApiClient;
   readonly llm: LlmClient;
   readonly allowedUserId: number;
-  readonly shell: AssistantShellRuntime;
+  readonly bookmarkCapability: BookmarkCapabilityInstance;
+  readonly shell: ShellTestHarnessShell;
   readonly recordedRetryDelays: number[];
   pollOnce(): Promise<number>;
   drainCaptures(): Promise<number>;
@@ -198,8 +208,9 @@ export function createShellTestHarness(
     }));
 
   const recordedRetryDelays: number[] = [];
+  let bookmarkCapability!: BookmarkCapabilityInstance;
 
-  const shell = createAssistantShell({
+  const baseShell = createAssistantShell({
     db: testDb.db,
     sqlite: testDb.sqlite,
     allowedTelegramUserId: allowedUserId,
@@ -207,14 +218,33 @@ export function createShellTestHarness(
     telegram,
     llm,
     clock,
-    extractionPorts: {
-      dnsLookup,
-      httpFetch,
-      runSubprocess: options.runSubprocess,
-      fetchWithBrowser: options.fetchWithBrowser,
+    capabilities: (ctx) => {
+      bookmarkCapability = createBookmarkCapability({
+        db: ctx.db,
+        sqlite: ctx.sqlite,
+        llm: ctx.llm,
+        eventBus: ctx.eventBus,
+        telegram: ctx.telegram,
+        statusReplies: ctx.statusReplies,
+        clock: ctx.clock,
+        extractionPorts: {
+          dnsLookup,
+          httpFetch,
+          runSubprocess: options.runSubprocess,
+          fetchWithBrowser: options.fetchWithBrowser,
+        },
+        platformAdapters: options.platformAdapters,
+        dashboardBaseUrl: ctx.dashboardBaseUrl,
+        autoStartWorker: false,
+        sleep: async (ms) => {
+          recordedRetryDelays.push(ms);
+          clock.advance(ms);
+        },
+        random: options.random ?? (() => 0.5),
+        onOpsAlert: ctx.recordOpsAlert,
+      });
+      return [bookmarkCapability, ...(options.extraCapabilities ?? [])];
     },
-    platformAdapters: options.platformAdapters,
-    extraCapabilities: options.extraCapabilities,
     staticDir: options.staticDir,
     auth: options.auth,
     ops: {
@@ -222,15 +252,21 @@ export function createShellTestHarness(
       ...options.ops,
     },
     sseHeartbeatMs: 0,
-    autoStartWorkers: false,
+    autoStartOpsMonitor: false,
     telegramPacer: options.telegramPacer ?? false,
-    telegramLogger: options.telegramLogger,
-    sleep: async (ms) => {
-      recordedRetryDelays.push(ms);
-      clock.advance(ms);
-    },
-    random: options.random ?? (() => 0.5),
+    logger: options.logger,
   });
+
+  const drainCaptures = async (): Promise<number> => {
+    if (!bookmarkCapability.worker) return 0;
+    return bookmarkCapability.worker.drain();
+  };
+
+  const shell: ShellTestHarnessShell = {
+    ...baseShell,
+    bookmarkCapability,
+    drainCaptures,
+  };
 
   let cleaned = false;
 
@@ -242,14 +278,13 @@ export function createShellTestHarness(
     telegram,
     llm,
     allowedUserId,
+    bookmarkCapability,
     shell,
     recordedRetryDelays,
     pollOnce() {
       return shell.pollOnce();
     },
-    drainCaptures() {
-      return shell.drainCaptures();
-    },
+    drainCaptures,
     request(input: string | URL | Request, init?: RequestInit) {
       return Promise.resolve(shell.app.request(input, init));
     },
