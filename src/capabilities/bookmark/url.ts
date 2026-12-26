@@ -49,6 +49,8 @@ const X_HOSTS = new Set([
 
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be']);
 
+const INSTAGRAM_HOSTS = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
+
 const GITHUB_RESERVED_OWNERS = new Set([
   'about',
   'collections',
@@ -119,7 +121,12 @@ export function classifyPlatform(urlString: string): BookmarkPlatform {
   const bareHost = host.replace(/^www\./, '');
   const segs = parsed.pathname.split('/').filter(Boolean);
 
-  if (X_HOSTS.has(host) && segs.length >= 3 && segs[1]?.toLowerCase() === 'status') {
+  if (
+    X_HOSTS.has(host) &&
+    segs.length >= 3 &&
+    segs[1]?.toLowerCase() === 'status' &&
+    /^\d+$/.test(segs[2] ?? '')
+  ) {
     return 'x';
   }
   if (YOUTUBE_HOSTS.has(host)) {
@@ -136,8 +143,9 @@ export function classifyPlatform(urlString: string): BookmarkPlatform {
     return 'medium';
   }
   if (
-    bareHost === 'instagram.com' &&
-    (segs[0] === 'p' || segs[0] === 'reel' || segs[0] === 'reels')
+    INSTAGRAM_HOSTS.has(host) &&
+    (segs[0] === 'p' || segs[0] === 'reel' || segs[0] === 'reels') &&
+    Boolean(segs[1])
   ) {
     return 'instagram';
   }
@@ -178,7 +186,8 @@ export function canonicalizeUrl(rawUrl: string): CanonicalizedUrl {
     segs.length >= 3 &&
     segs[1]?.toLowerCase() === 'status' &&
     segs[0] &&
-    segs[2]
+    segs[2] &&
+    /^\d+$/.test(segs[2])
   ) {
     const handle = segs[0].toLowerCase();
     const statusId = segs[2];
@@ -223,7 +232,7 @@ export function canonicalizeUrl(rawUrl: string): CanonicalizedUrl {
 
   // Platform-scoped canonicalization: Instagram
   if (
-    bareHost === 'instagram.com' &&
+    INSTAGRAM_HOSTS.has(host) &&
     segs.length >= 2 &&
     (segs[0] === 'p' || segs[0] === 'reel' || segs[0] === 'reels') &&
     segs[1]
@@ -322,6 +331,67 @@ export function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
+export function isLoginOrConsentBounceUrl(urlString: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+
+  if (host.startsWith('consent.')) {
+    return true;
+  }
+  if (
+    /\/accounts\/login(?:\/|$)/i.test(pathname) ||
+    /\/i\/flow\/login(?:\/|$)/i.test(pathname) ||
+    /^\/login\/?$/i.test(pathname) ||
+    /^\/signin\/?$/i.test(pathname) ||
+    /^\/consent\/?$/i.test(pathname)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function expandIpv6ToHextets(ip: string): number[] | null {
+  let addr = ip.toLowerCase();
+  // Convert embedded dotted-quad IPv4 suffix (e.g. ::ffff:127.0.0.1) into two hex groups
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) {
+    return null;
+  }
+
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+
+  const hextets: number[] = [];
+  for (const g of groups) {
+    const val = Number.parseInt(g, 16);
+    if (!Number.isInteger(val) || val < 0 || val > 0xffff) return null;
+    hextets.push(val);
+  }
+  return hextets;
+}
+
 export function isBlockedIp(ip: string): boolean {
   const trimmed = ip.trim().toLowerCase();
   const zoneIdx = trimmed.indexOf('%');
@@ -331,32 +401,27 @@ export function isBlockedIp(ip: string): boolean {
     return isBlockedIpv4(clean);
   }
   if (net.isIPv6(clean)) {
-    if (clean === '::' || clean === '::1') return true;
-    // IPv4-mapped dotted form (::ffff:127.0.0.1)
-    if (clean.startsWith('::ffff:')) {
-      const rest = clean.slice('::ffff:'.length);
-      if (net.isIPv4(rest)) {
-        return isBlockedIpv4(rest);
-      }
-      // Hex form produced by Node URL parser, e.g. ::ffff:7f00:1
-      const hexParts = rest.split(':');
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16);
-        const lo = Number.parseInt(hexParts[1]!, 16);
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isBlockedIpv4(ipv4);
-        }
-      }
+    const h = expandIpv6ToHextets(clean);
+    if (!h) return true;
+
+    const isAllZeroPrefix =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+
+    // Unspecified :: and loopback ::1
+    if (isAllZeroPrefix && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) {
+      return true;
     }
-    // Expand leading hextet for prefix checks
-    const firstHextetStr = clean.split(':')[0] || '0';
-    const firstHextet = Number.parseInt(firstHextetStr, 16);
-    if (!Number.isNaN(firstHextet)) {
-      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+
+    // IPv4-mapped ::ffff:0:0/96
+    if (isAllZeroPrefix && h[5] === 0xffff) {
+      const ipv4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isBlockedIpv4(ipv4);
     }
+
+    const first = h[0]!;
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
   return true;
