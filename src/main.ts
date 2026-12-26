@@ -2,38 +2,50 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { createBookmarkCapability } from './capabilities/bookmark/index.js';
 import { openDatabase, runMigrations } from './db/index.js';
 import { loadConfigOrExit } from './shell/config.js';
-import { createShellApp } from './shell/http.js';
+import type { LlmClient } from './shell/llm.js';
+import { createAssistantShell } from './shell/runtime.js';
+import { HttpTelegramApiClient } from './shell/telegram.js';
 
 const DEFAULT_STATIC_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../dist/web',
 );
 
+function createUnconfiguredProductionLlmClient(): LlmClient {
+  return {
+    async generateStructured() {
+      throw new Error(
+        'Production GeminiLlmClient is not yet wired (implemented in Ticket #21).',
+      );
+    },
+  };
+}
+
 async function main(): Promise<void> {
   const config = loadConfigOrExit(process.env);
   const dbHandle = openDatabase(config.databasePath);
   runMigrations(dbHandle.db);
 
-  const capabilities = [createBookmarkCapability()];
   const staticDir = fs.existsSync(DEFAULT_STATIC_DIR) ? DEFAULT_STATIC_DIR : undefined;
+  const telegram = new HttpTelegramApiClient(config.telegramBotToken);
+  const llm = createUnconfiguredProductionLlmClient();
 
-  const app = createShellApp({
+  const shell = createAssistantShell({
+    db: dbHandle.db,
     sqlite: dbHandle.sqlite,
-    capabilities,
+    allowedTelegramUserId: config.allowedTelegramUserId,
+    dashboardBaseUrl: config.dashboardBaseUrl,
+    telegram,
+    llm,
     staticDir,
   });
 
-  for (const capability of capabilities) {
-    if (capability.start) {
-      await capability.start();
-    }
-  }
+  await shell.start();
 
   const server = serve({
-    fetch: app.fetch,
+    fetch: shell.app.fetch,
     hostname: config.host,
     port: config.port,
   });
@@ -44,11 +56,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
 
     server.close();
-    for (const capability of [...capabilities].reverse()) {
-      if (capability.stop) {
-        await capability.stop();
-      }
-    }
+    await shell.stop();
     try {
       dbHandle.sqlite.pragma('wal_checkpoint(TRUNCATE)');
     } finally {
