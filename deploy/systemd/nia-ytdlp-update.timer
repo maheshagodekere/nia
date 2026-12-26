@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly standalone yt-dlp self-update timer for Nia
+
+[Timer]
+OnCalendar=Sun *-*-* 04:15:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=nia-ytdlp-update.service
+
+[Install]
+WantedBy=timers.target

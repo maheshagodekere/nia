@@ -104,6 +104,11 @@ const rawEnvSchema = z
       .trim()
       .optional()
       .transform((val) => (val && val.length > 0 ? val : undefined)),
+    BACKUP_REMOTE_TARGET: z
+      .string()
+      .trim()
+      .optional()
+      .transform((val) => (val && val.length > 0 ? val : undefined)),
     HEALTHCHECK_PING_URL: optionalHttpUrl,
   })
   .superRefine((data, ctx) => {
@@ -138,6 +143,7 @@ export interface AssistantShellConfig {
   readonly geminiApiKey: string;
   readonly logLevel: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace' | 'silent';
   readonly backupDir: string | undefined;
+  readonly backupRemoteTarget: string | undefined;
   readonly healthcheckPingUrl: string | undefined;
 }
 
@@ -216,6 +222,7 @@ export function parseConfig(
     geminiApiKey: parsed.GEMINI_API_KEY!,
     logLevel: parsed.LOG_LEVEL,
     backupDir: parsed.BACKUP_DIR,
+    backupRemoteTarget: parsed.BACKUP_REMOTE_TARGET,
     healthcheckPingUrl: parsed.HEALTHCHECK_PING_URL,
   };
 }

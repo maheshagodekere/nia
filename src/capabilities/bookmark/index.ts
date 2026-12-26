@@ -16,6 +16,7 @@ import {
   type PlatformExtractorAdapter,
 } from './extractor.js';
 import type { BookmarkPlatform } from './completeness.js';
+import { createCaptureHousekeeper } from './housekeeping.js';
 import { createBookmarkRepository, type BookmarkRepository } from './repository.js';
 import { createBookmarkRouter } from './router.js';
 import { createBookmarkSummarizer } from './summarizer.js';
@@ -98,6 +99,11 @@ export function createBookmarkCapability(
     dashboardBaseUrl: deps.dashboardBaseUrl,
     sleep: deps.sleep,
     random: deps.random,
+  });
+
+  const housekeeper = createCaptureHousekeeper({
+    db: deps.db,
+    clock,
   });
 
   const router = createBookmarkRouter({ repository });
@@ -296,11 +302,13 @@ export function createBookmarkCapability(
     },
     start() {
       repository.recoverInterruptedCaptures(clock.now());
+      housekeeper.start();
       if (deps.autoStartWorker !== false) {
         worker.start();
       }
     },
     async stop() {
+      housekeeper.stop();
       await worker.stop();
     },
     getStatus() {
