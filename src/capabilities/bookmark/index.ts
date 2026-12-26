@@ -17,6 +17,7 @@ import {
 } from './extractor.js';
 import type { BookmarkPlatform } from './completeness.js';
 import { createCaptureHousekeeper } from './housekeeping.js';
+import { createLazyPlaywrightManager } from './playwright.js';
 import { createBookmarkRepository, type BookmarkRepository } from './repository.js';
 import { createBookmarkRouter } from './router.js';
 import { createBookmarkSummarizer } from './summarizer.js';
@@ -81,7 +82,18 @@ export function createBookmarkCapability(
 
   const clock = deps.clock ?? systemClock;
   const repository = createBookmarkRepository(deps.db, deps.sqlite);
-  const extractor = createUrlExtractor(deps.extractionPorts, {
+  const ownedPlaywright = deps.extractionPorts?.fetchWithBrowser
+    ? null
+    : createLazyPlaywrightManager({
+        clock,
+        dnsLookup: deps.extractionPorts?.dnsLookup,
+      });
+  const extractionPorts: Partial<ExtractionPorts> = {
+    ...(deps.extractionPorts ?? {}),
+    fetchWithBrowser:
+      deps.extractionPorts?.fetchWithBrowser ?? ownedPlaywright?.fetchHtml,
+  };
+  const extractor = createUrlExtractor(extractionPorts, {
     platformAdapters: deps.platformAdapters,
   });
   const summarizer = createBookmarkSummarizer({ llm: deps.llm });
@@ -319,6 +331,9 @@ export function createBookmarkCapability(
     async stop() {
       housekeeper.stop();
       await worker.stop();
+      if (ownedPlaywright) {
+        await ownedPlaywright.close();
+      }
     },
     getStatus() {
       const counts = repository.getCounts();

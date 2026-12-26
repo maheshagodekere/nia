@@ -15,6 +15,7 @@
     "build:web": "vite build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "smoke:extract": "tsx scripts/smoke-extract.ts",
     "db:generate": "drizzle-kit generate",
     "setup": "tsx src/cli/setup.ts",
     "backup": "tsx src/cli/backup.ts",

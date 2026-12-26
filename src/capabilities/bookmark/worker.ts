@@ -2,6 +2,8 @@ import type { Clock } from '../../shell/clock.js';
 import type { ShellEventBus } from '../../shell/events.js';
 import { classifyLlmError, type LlmError } from '../../shell/llm.js';
 import type { TelegramStatusReplyFactory } from '../../shell/telegram.js';
+import type { CaptureRow } from '../../db/schema.js';
+import { isCompletenessUpgrade } from './completeness.js';
 import type { ExtractedContent, UrlExtractor } from './extractor.js';
 import {
   DEFAULT_CAPTURE_LEASE_MS,
@@ -234,6 +236,200 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     }
   }
 
+  async function runReextract(claimed: CaptureRow, domain: string | undefined): Promise<boolean> {
+    if (claimed.targetBookmarkId === null) {
+      options.repository.markCaptureDismissed(claimed.id, options.clock.now());
+      options.eventBus.emit('bookmark:capture_updated', {
+        captureId: claimed.id,
+        status: 'dismissed',
+        canonicalUrl: claimed.canonicalUrl,
+      });
+      return true;
+    }
+
+    const targetBefore = options.repository.getBookmarkById(claimed.targetBookmarkId);
+    if (!targetBefore) {
+      options.repository.markCaptureDismissed(claimed.id, options.clock.now());
+      options.eventBus.emit('bookmark:capture_updated', {
+        captureId: claimed.id,
+        status: 'dismissed',
+        canonicalUrl: claimed.canonicalUrl,
+      });
+      return true;
+    }
+
+    let extracted: ExtractedContent;
+    if (claimed.extractedPayloadJson) {
+      extracted = JSON.parse(claimed.extractedPayloadJson) as ExtractedContent;
+    } else {
+      options.eventBus.emit('bookmark:capture_updated', {
+        captureId: claimed.id,
+        status: 'extracting',
+        canonicalUrl: claimed.canonicalUrl,
+        bookmarkId: targetBefore.id,
+      });
+
+      await updateStatusBubble(
+        claimed.telegramChatId,
+        claimed.telegramStatusMessageId,
+        formatCaptureStageText('extracting', { domain }),
+      );
+
+      extracted = await options.extractor.extract({
+        rawUrl: claimed.rawUrl,
+        userNote: targetBefore.userNote,
+      });
+
+      // Re-check target existence after extraction (could have been hard-deleted in flight)
+      const targetAfterExtract = options.repository.getBookmarkById(claimed.targetBookmarkId);
+      if (!targetAfterExtract) {
+        options.repository.markCaptureDismissed(claimed.id, options.clock.now());
+        options.eventBus.emit('bookmark:capture_updated', {
+          captureId: claimed.id,
+          status: 'dismissed',
+          canonicalUrl: claimed.canonicalUrl,
+        });
+        return true;
+      }
+
+      // Strict non-downgrading check: skip LLM completely when completeness did not improve
+      if (!isCompletenessUpgrade(targetAfterExtract.completeness, extracted.completeness)) {
+        const unchanged = options.repository.completeReextractUnchanged(
+          claimed.id,
+          targetAfterExtract.id,
+          options.clock.now(),
+        );
+        if (unchanged.kind === 'dismissed') {
+          options.eventBus.emit('bookmark:capture_updated', {
+            captureId: claimed.id,
+            status: 'dismissed',
+            canonicalUrl: claimed.canonicalUrl,
+          });
+          return true;
+        }
+        await finishStatusBubbleWithBookmark(
+          claimed.telegramChatId,
+          claimed.telegramStatusMessageId,
+          unchanged.bookmark,
+          'Re-extract unchanged',
+        );
+        options.eventBus.emit('bookmark:capture_updated', {
+          captureId: claimed.id,
+          status: 'completed',
+          bookmarkId: unchanged.bookmark.id,
+          canonicalUrl: unchanged.bookmark.canonicalUrl,
+          upgraded: false,
+        });
+        return true;
+      }
+
+      // Pre-LLM checkpoint on captures.extracted_payload_json
+      options.repository.markCaptureSummarizing(
+        claimed.id,
+        JSON.stringify(extracted),
+        options.clock.now(),
+      );
+    }
+
+    options.eventBus.emit('bookmark:capture_updated', {
+      captureId: claimed.id,
+      status: 'summarizing',
+      canonicalUrl: claimed.canonicalUrl,
+      bookmarkId: claimed.targetBookmarkId,
+    });
+
+    await updateStatusBubble(
+      claimed.telegramChatId,
+      claimed.telegramStatusMessageId,
+      formatCaptureStageText('summarizing', { domain }),
+    );
+
+    try {
+      const existingTags = options.repository.listActiveTagNames(300);
+      const summaryResult = await summarizeWithRetries(
+        claimed.id,
+        extracted,
+        existingTags,
+        stopController?.signal,
+      );
+
+      const result = options.repository.completeReextractWithBookmark({
+        captureId: claimed.id,
+        targetBookmarkId: claimed.targetBookmarkId,
+        resolvedUrl: extracted.resolvedUrl,
+        title: summaryResult.title,
+        summary: summaryResult.summary,
+        author: extracted.author,
+        publishedAt: extracted.publishedAt,
+        completeness: extracted.completeness,
+        completenessReason: extracted.completenessReason,
+        extractorUsed: extracted.extractorUsed,
+        tags: summaryResult.tags,
+        nowMs: options.clock.now(),
+      });
+
+      if (result.kind === 'dismissed') {
+        options.eventBus.emit('bookmark:capture_updated', {
+          captureId: claimed.id,
+          status: 'dismissed',
+          canonicalUrl: claimed.canonicalUrl,
+        });
+        return true;
+      }
+
+      await finishStatusBubbleWithBookmark(
+        claimed.telegramChatId,
+        claimed.telegramStatusMessageId,
+        result.bookmark,
+        result.kind === 'upgraded' ? 'Re-extracted & upgraded' : 'Re-extract unchanged',
+      );
+
+      options.eventBus.emit('bookmark:capture_updated', {
+        captureId: claimed.id,
+        status: 'completed',
+        bookmarkId: result.bookmark.id,
+        canonicalUrl: result.bookmark.canonicalUrl,
+        upgraded: result.kind === 'upgraded',
+      });
+      if (result.kind === 'upgraded') {
+        options.eventBus.emit('bookmark:updated', {
+          bookmark: result.bookmark,
+        });
+      }
+      return true;
+    } catch (error) {
+      if (stopController?.signal.aborted) {
+        return false;
+      }
+
+      const llmError = classifyLlmError(error);
+      const actionableDetail = formatActionableLlmError(llmError);
+      options.repository.markCaptureFailed(
+        claimed.id,
+        llmError.code,
+        `${actionableDetail} (${llmError.message})`,
+        options.clock.now(),
+      );
+
+      await finishStatusBubbleWithFailure(
+        claimed.telegramChatId,
+        claimed.telegramStatusMessageId,
+        claimed.id,
+        domain,
+        actionableDetail,
+      );
+
+      options.eventBus.emit('bookmark:capture_updated', {
+        captureId: claimed.id,
+        status: 'failed',
+        canonicalUrl: claimed.canonicalUrl,
+        errorCode: llmError.code,
+      });
+
+      return true;
+    }
+  }
+
   async function runOnce(): Promise<boolean> {
     const claimed = options.repository.claimNextCapture(
       workerId,
@@ -249,6 +445,10 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         return undefined;
       }
     })();
+
+    if (claimed.kind === 'reextract') {
+      return runReextract(claimed, domain);
+    }
 
     let extracted: ExtractedContent;
 
@@ -284,11 +484,12 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
             nowMs: options.clock.now(),
           });
 
+          const noteAdded = updated.userNote !== existing.userNote;
           await finishStatusBubbleWithBookmark(
             claimed.telegramChatId,
             claimed.telegramStatusMessageId,
             updated,
-            'Already saved',
+            noteAdded ? 'Already saved · added your note' : 'Already saved',
           );
 
           options.eventBus.emit('bookmark:capture_updated', {

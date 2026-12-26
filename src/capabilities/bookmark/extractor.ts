@@ -1,19 +1,23 @@
-import { Defuddle } from 'defuddle/node';
-import { parseHTML } from 'linkedom';
 import type {
   BookmarkPlatform,
   CompletenessReason,
   ExtractionCompleteness,
 } from './completeness.js';
+import { createDefaultPlatformAdapters } from './extractors/index.js';
+import { inspectHtmlSignals, runDefuddleSafely } from './extractors/html-signals.js';
 import {
   assertSafeUrl,
   canonicalizeUrl,
   defaultDnsLookup,
+  isLoginOrConsentBounceUrl,
   type DnsLookup,
 } from './url.js';
 
 export const MAX_EXTRACTED_TEXT_CHARS = 100_000;
 export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+export const DEFAULT_EXTRACTION_CEILING_MS = 45_000;
+export const DEFAULT_MAX_TRANSIENT_RETRIES = 1;
+export const DEFAULT_RETRY_DELAY_MS = 150;
 export const MAX_HTTP_REDIRECTS = 5;
 export const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
 
@@ -54,6 +58,7 @@ export interface BrowserFetchResult {
   readonly status: number;
   readonly finalUrl: string;
   readonly html: string;
+  readonly ssrfBlocked?: boolean;
   readonly error?: string;
 }
 
@@ -128,6 +133,8 @@ export interface SafeFetchOptions {
   readonly timeoutMs?: number;
   readonly allowJson?: boolean;
   readonly stopOnLoginRedirect?: boolean;
+  readonly maxTransientRetries?: number;
+  readonly retryDelayMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -253,7 +260,26 @@ export function capExtractedText(text: string): string {
   return cleaned.slice(0, headLen) + marker + cleaned.slice(cleaned.length - tailLen);
 }
 
-export async function safeFetchWithSsrfGuard(
+function isTransientHttpStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function safeFetchSingleAttempt(
   url: string,
   ports: ExtractionPorts,
   options: SafeFetchOptions = {},
@@ -261,6 +287,18 @@ export async function safeFetchWithSsrfGuard(
   let currentUrl = url;
 
   for (let hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        headers: {},
+        body: '',
+        error: 'aborted',
+      };
+    }
+
     const ssrf = await assertSafeUrl(currentUrl, ports.dnsLookup);
     if (!ssrf.ok) {
       return {
@@ -364,154 +402,38 @@ export async function safeFetchWithSsrfGuard(
   };
 }
 
-interface ParsedHtmlMetadata {
-  readonly title: string | null;
-  readonly description: string | null;
-  readonly author: string | null;
-  readonly publishedAt: number | null;
-  readonly bodyText: string;
-}
-
-function parseDateToEpochMs(value: unknown): number | null {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
-}
-
-function extractAuthorName(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = extractAuthorName(item);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (value && typeof value === 'object' && 'name' in value) {
-    const name = (value as { name?: unknown }).name;
-    if (typeof name === 'string' && name.trim()) return name.trim();
-  }
-  return null;
-}
-
-function parseHtmlMetadata(html: string): ParsedHtmlMetadata {
-  if (!html || !html.trim()) {
-    return {
-      title: null,
-      description: null,
-      author: null,
-      publishedAt: null,
-      bodyText: '',
-    };
-  }
-
-  // Guard fragment/non-document HTML so linkedom always receives a valid HTML document.
-  const normalizedHtml = /<html[\s>]/i.test(html)
-    ? html
-    : `<!doctype html><html><body>${html}</body></html>`;
-
-  try {
-    const { document } = parseHTML(normalizedHtml);
-    const getMeta = (attr: 'property' | 'name', val: string): string | null => {
-      const el = document.querySelector(`meta[${attr}="${val}"]`);
-      return el?.getAttribute('content')?.trim() || null;
-    };
-
-    let title =
-      getMeta('property', 'og:title') ||
-      getMeta('name', 'twitter:title') ||
-      document.querySelector('title')?.textContent?.trim() ||
-      null;
-    let description =
-      getMeta('property', 'og:description') ||
-      getMeta('name', 'description') ||
-      getMeta('name', 'twitter:description') ||
-      null;
-    let author = getMeta('name', 'author') || getMeta('property', 'article:author') || null;
-    let publishedAt =
-      parseDateToEpochMs(getMeta('property', 'article:published_time')) ||
-      parseDateToEpochMs(getMeta('name', 'pubdate')) ||
-      null;
-
-    const ldScripts = [...document.querySelectorAll('script[type="application/ld+json"]')];
-    for (const script of ldScripts) {
-      const raw = script.textContent?.trim();
-      if (!raw) continue;
-      try {
-        const parsed = JSON.parse(raw) as unknown;
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        for (const item of items) {
-          if (!item || typeof item !== 'object') continue;
-          const record = item as Record<string, unknown>;
-          if (!title && typeof record.headline === 'string' && record.headline.trim()) {
-            title = record.headline.trim();
-          }
-          if (!description && typeof record.description === 'string' && record.description.trim()) {
-            description = record.description.trim();
-          }
-          if (!author) {
-            author = extractAuthorName(record.author);
-          }
-          if (publishedAt === null) {
-            publishedAt = parseDateToEpochMs(record.datePublished);
-          }
-        }
-      } catch {
-        // Ignore malformed JSON-LD
-      }
-    }
-
-    const bodyClone = document.body?.cloneNode(true) as
-      | { querySelectorAll?: (selector: string) => Iterable<{ remove: () => void }>; textContent?: string | null }
-      | undefined;
-    if (bodyClone?.querySelectorAll) {
-      for (const el of bodyClone.querySelectorAll('script, style, noscript, svg')) {
-        el.remove();
-      }
-    }
-    const bodyText = (bodyClone?.textContent ?? '').replace(/\s+/g, ' ').trim();
-
-    return { title, description, author, publishedAt, bodyText };
-  } catch {
-    return {
-      title: null,
-      description: null,
-      author: null,
-      publishedAt: null,
-      bodyText: '',
-    };
-  }
-}
-
-async function runDefuddleSafely(
-  html: string,
+export async function safeFetchWithSsrfGuard(
   url: string,
-): Promise<{ title: string | null; author: string | null; description: string | null; text: string } | null> {
-  const trimmed = html.trim();
-  if (!trimmed) return null;
+  ports: ExtractionPorts,
+  options: SafeFetchOptions = {},
+): Promise<SafeFetchOutcome> {
+  const maxRetries = options.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  // Guard non-HTML/fragment input before passing to Defuddle/linkedom.
-  const safeHtml = /<html[\s>]/i.test(trimmed)
-    ? trimmed
-    : `<!doctype html><html><body>${trimmed}</body></html>`;
+  let outcome = await safeFetchSingleAttempt(url, ports, options);
 
-  try {
-    // IMPORTANT (ADR-0002): useAsync: false keeps Defuddle strictly local & SSRF-safe.
-    const result = await Defuddle(safeHtml, url, { markdown: true, useAsync: false });
-    const rawContent =
-      (typeof result.content === 'string' ? result.content : '') || '';
-    return {
-      title: typeof result.title === 'string' && result.title.trim() ? result.title.trim() : null,
-      author: typeof result.author === 'string' && result.author.trim() ? result.author.trim() : null,
-      description:
-        typeof result.description === 'string' && result.description.trim()
-          ? result.description.trim()
-          : null,
-      text: rawContent.trim(),
-    };
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (options.signal?.aborted) break;
+    if (
+      outcome.ok ||
+      outcome.ssrfBlocked ||
+      outcome.unsupportedContentType ||
+      outcome.loginRedirect
+    ) {
+      break;
+    }
+
+    const isTransient =
+      (outcome.status === 0 && outcome.error !== 'too_many_redirects' && outcome.error !== 'aborted') ||
+      isTransientHttpStatus(outcome.status);
+    if (!isTransient) break;
+
+    await sleepWithSignal(retryDelayMs * (attempt + 1), options.signal);
+    if (options.signal?.aborted) break;
+    outcome = await safeFetchSingleAttempt(url, ports, options);
   }
+
+  return outcome;
 }
 
 function buildStage4Fallback(params: {
@@ -550,6 +472,42 @@ function buildStage4Fallback(params: {
 
 export interface CreateUrlExtractorOptions {
   readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
+  readonly extractionCeilingMs?: number;
+  readonly maxTransientRetries?: number;
+  readonly retryDelayMs?: number;
+}
+
+function resolveCanonicalDomain(
+  rawUrl: string,
+  finalUrl: string | null,
+  fallbackDomain: string,
+): {
+  readonly resolvedUrl: string | null;
+  readonly resolvedCanonicalUrl: string | null;
+  readonly effectiveDomain: string;
+} {
+  const resolvedUrl = finalUrl && finalUrl !== rawUrl ? finalUrl : null;
+  if (!resolvedUrl || isLoginOrConsentBounceUrl(resolvedUrl)) {
+    return {
+      resolvedUrl,
+      resolvedCanonicalUrl: null,
+      effectiveDomain: fallbackDomain,
+    };
+  }
+  try {
+    const parsed = canonicalizeUrl(resolvedUrl);
+    return {
+      resolvedUrl,
+      resolvedCanonicalUrl: parsed.canonicalUrl,
+      effectiveDomain: parsed.domain,
+    };
+  } catch {
+    return {
+      resolvedUrl,
+      resolvedCanonicalUrl: null,
+      effectiveDomain: fallbackDomain,
+    };
+  }
 }
 
 export function createUrlExtractor(
@@ -557,64 +515,183 @@ export function createUrlExtractor(
   options: CreateUrlExtractorOptions = {},
 ): UrlExtractor {
   const ports = createDefaultExtractionPorts(portsInput);
-  const platformAdapters = options.platformAdapters ?? {};
+  const platformAdapters: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>> = {
+    ...createDefaultPlatformAdapters(),
+    ...(options.platformAdapters ?? {}),
+  };
+  const extractionCeilingMs = options.extractionCeilingMs ?? DEFAULT_EXTRACTION_CEILING_MS;
+  const maxTransientRetries = options.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  return {
-    async extract(input: ExtractInput): Promise<ExtractedContent> {
-      const userNote = input.userNote?.trim() ? input.userNote.trim() : null;
-      const canonical = canonicalizeUrl(input.rawUrl);
+  async function extractWithinSignal(
+    canonical: ReturnType<typeof canonicalizeUrl>,
+    userNote: string | null,
+    signal: AbortSignal,
+  ): Promise<ExtractedContent> {
+    // Stage 0: SSRF guard before any outbound request
+    const initialSsrf = await assertSafeUrl(canonical.rawUrl, ports.dnsLookup);
+    if (!initialSsrf.ok) {
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl: null,
+        resolvedCanonicalUrl: null,
+        domain: canonical.domain,
+        platform: canonical.platform,
+        userNote,
+        completenessReason: initialSsrf.isSsrf ? 'ssrf_blocked' : 'unreachable',
+        extractorUsed: initialSsrf.isSsrf ? 'stage0:ssrf-guard' : 'stage4:no-denial',
+      });
+    }
 
-      // Stage 0: SSRF guard before any outbound request
-      const initialSsrf = await assertSafeUrl(canonical.rawUrl, ports.dnsLookup);
-      if (!initialSsrf.ok) {
-        return buildStage4Fallback({
+    const safeFetch = (url: string, fetchOpts?: SafeFetchOptions) =>
+      safeFetchWithSsrfGuard(url, ports, {
+        maxTransientRetries,
+        retryDelayMs,
+        signal,
+        ...fetchOpts,
+      });
+
+    // Stage 1: Pluggable platform adapters
+    const adapter = platformAdapters[canonical.platform];
+    if (adapter) {
+      const adapted = await adapter({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        domain: canonical.domain,
+        platform: canonical.platform,
+        userNote,
+        ports,
+        safeFetch,
+        signal,
+      });
+      if (adapted) {
+        return adapted;
+      }
+    }
+
+    // Stage 2: Fast HTTP + local defuddle/node (useAsync: false) + OpenGraph/JSON-LD
+    const response = await safeFetch(canonical.rawUrl);
+    const { resolvedUrl, resolvedCanonicalUrl, effectiveDomain } = resolveCanonicalDomain(
+      canonical.rawUrl,
+      response.finalUrl,
+      canonical.domain,
+    );
+
+    if (response.ssrfBlocked) {
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl: null,
+        resolvedCanonicalUrl: null,
+        domain: canonical.domain,
+        platform: canonical.platform,
+        userNote,
+        completenessReason: 'ssrf_blocked',
+        extractorUsed: 'stage0:ssrf-guard',
+      });
+    }
+
+    if (response.unsupportedContentType) {
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl,
+        resolvedCanonicalUrl,
+        domain: effectiveDomain,
+        platform: canonical.platform,
+        userNote,
+        completenessReason: 'unsupported_content_type',
+        extractorUsed: 'stage4:unsupported-content-type',
+      });
+    }
+
+    const isPlainText = response.contentType.toLowerCase().includes('text/plain');
+    if (response.ok && isPlainText) {
+      const text = capExtractedText(response.body);
+      if (text.length >= 200) {
+        return {
           rawUrl: canonical.rawUrl,
           canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl: null,
-          resolvedCanonicalUrl: null,
-          domain: canonical.domain,
+          resolvedUrl,
+          resolvedCanonicalUrl,
+          domain: effectiveDomain,
           platform: canonical.platform,
+          title: null,
+          description: null,
+          author: null,
+          publishedAt: null,
+          extractedText: text,
           userNote,
-          completenessReason: initialSsrf.isSsrf ? 'ssrf_blocked' : 'unreachable',
-          extractorUsed: initialSsrf.isSsrf ? 'stage0:ssrf-guard' : 'stage4:no-denial',
-        });
+          completeness: 'full',
+          completenessReason: null,
+          extractorUsed: 'stage2:http-text',
+        };
       }
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl,
+        resolvedCanonicalUrl,
+        domain: effectiveDomain,
+        platform: canonical.platform,
+        description: text || null,
+        userNote,
+        completenessReason: 'unreachable',
+        extractorUsed: 'stage4:empty-body',
+      });
+    }
 
-      const safeFetch = (url: string, fetchOpts?: SafeFetchOptions) =>
-        safeFetchWithSsrfGuard(url, ports, { signal: input.signal, ...fetchOpts });
+    const meta = inspectHtmlSignals(response.body, response.status, response.headers);
 
-      // Stage 1: Pluggable platform adapter hook (populated by Ticket #20)
-      const adapter = platformAdapters[canonical.platform];
-      if (adapter) {
-        const adapted = await adapter({
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          userNote,
-          ports,
-          safeFetch,
-          signal: input.signal,
-        });
-        if (adapted) {
-          return adapted;
-        }
-      }
+    if (!response.ok && !meta.cloudflareChallenge) {
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl,
+        resolvedCanonicalUrl,
+        domain: effectiveDomain,
+        platform: canonical.platform,
+        userNote,
+        completenessReason: 'unreachable',
+        extractorUsed: 'stage4:unreachable',
+      });
+    }
 
-      // Stage 2: Fast HTTP + local defuddle/node (useAsync: false) + OpenGraph/JSON-LD
-      const response = await safeFetch(canonical.rawUrl);
-      const resolvedUrl =
-        response.finalUrl && response.finalUrl !== canonical.rawUrl ? response.finalUrl : null;
-      let resolvedCanonicalUrl: string | null = null;
-      if (resolvedUrl && !/\/accounts\/login/i.test(resolvedUrl)) {
-        try {
-          resolvedCanonicalUrl = canonicalizeUrl(resolvedUrl).canonicalUrl;
-        } catch {
-          resolvedCanonicalUrl = null;
-        }
-      }
+    const defuddled = response.ok
+      ? await runDefuddleSafely(response.body, response.finalUrl)
+      : null;
 
-      if (response.ssrfBlocked) {
+    let title = defuddled?.title || meta.title;
+    let author = defuddled?.author || meta.author;
+    let description = defuddled?.description || meta.description;
+    let publishedAt = meta.publishedAt;
+    const primaryText = capExtractedText(defuddled?.text || '');
+    const fallbackBodyText = capExtractedText(meta.bodyText);
+
+    // Prefer Defuddle content; fall back to visible body text if Defuddle under-extracted
+    // a valid non-article page (e.g., index/tag feed)
+    let bestText =
+      primaryText.length >= 200
+        ? primaryText
+        : fallbackBodyText.length >= 200
+          ? fallbackBodyText
+          : primaryText || fallbackBodyText;
+    let extractorUsed = 'stage2:http+defuddle';
+    let finalResolvedUrl = resolvedUrl;
+    let finalResolvedCanonical = resolvedCanonicalUrl;
+    let finalDomain = effectiveDomain;
+    let stillCloudflareBlocked = meta.cloudflareChallenge;
+
+    // Stage 3: Lazy Playwright Chromium ONLY on thin body (<200 chars) + SPA shell markers
+    // or soft Cloudflare JS challenge (never on normal pages, plain 404s, Instagram, or x.com).
+    const shouldEscalateToPlaywright =
+      Boolean(ports.fetchWithBrowser) &&
+      (meta.cloudflareChallenge || (bestText.length < 200 && meta.spaMarkers.length > 0));
+
+    if (shouldEscalateToPlaywright && ports.fetchWithBrowser) {
+      const pwRes = await ports.fetchWithBrowser(canonical.rawUrl, { signal });
+      if (pwRes.ssrfBlocked) {
         return buildStage4Fallback({
           rawUrl: canonical.rawUrl,
           canonicalUrl: canonical.canonicalUrl,
@@ -628,146 +705,155 @@ export function createUrlExtractor(
         });
       }
 
-      if (response.unsupportedContentType) {
-        return buildStage4Fallback({
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl,
-          resolvedCanonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          userNote,
-          completenessReason: 'unsupported_content_type',
-          extractorUsed: 'stage4:unsupported-content-type',
-        });
-      }
+      const pwMeta = inspectHtmlSignals(pwRes.html, pwRes.status, {});
+      stillCloudflareBlocked = pwMeta.cloudflareChallenge || (meta.cloudflareChallenge && !pwRes.ok);
 
-      if (!response.ok) {
-        return buildStage4Fallback({
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl,
-          resolvedCanonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          userNote,
-          completenessReason: 'unreachable',
-          extractorUsed: 'stage4:unreachable',
-        });
-      }
+      if (pwRes.html.trim().length > 0 && !pwMeta.cloudflareChallenge) {
+        const pwDefuddled = await runDefuddleSafely(pwRes.html, pwRes.finalUrl || canonical.rawUrl);
+        const pwPrimary = capExtractedText(pwDefuddled?.text || '');
+        const pwFallback = capExtractedText(pwMeta.bodyText);
+        const pwBest =
+          pwPrimary.length >= 200
+            ? pwPrimary
+            : pwFallback.length >= 200
+              ? pwFallback
+              : pwPrimary || pwFallback;
 
-      const isPlainText = response.contentType.toLowerCase().includes('text/plain');
-      if (isPlainText) {
-        const text = capExtractedText(response.body);
-        if (text.length >= 200) {
-          return {
-            rawUrl: canonical.rawUrl,
-            canonicalUrl: canonical.canonicalUrl,
-            resolvedUrl,
-            resolvedCanonicalUrl,
-            domain: canonical.domain,
-            platform: canonical.platform,
-            title: null,
-            description: null,
-            author: null,
-            publishedAt: null,
-            extractedText: text,
-            userNote,
-            completeness: 'full',
-            completenessReason: null,
-            extractorUsed: 'stage2:http-text',
-          };
+        if (pwBest.length > bestText.length) {
+          bestText = pwBest;
+          title = pwDefuddled?.title || pwMeta.title || title;
+          author = pwDefuddled?.author || pwMeta.author || author;
+          description = pwDefuddled?.description || pwMeta.description || description;
+          publishedAt = pwMeta.publishedAt ?? publishedAt;
+          extractorUsed = 'stage3:playwright+defuddle';
+          const pwResolved = resolveCanonicalDomain(
+            canonical.rawUrl,
+            pwRes.finalUrl,
+            canonical.domain,
+          );
+          finalResolvedUrl = pwResolved.resolvedUrl;
+          finalResolvedCanonical = pwResolved.resolvedCanonicalUrl;
+          finalDomain = pwResolved.effectiveDomain;
         }
-        return buildStage4Fallback({
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl,
-          resolvedCanonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          description: text || null,
-          userNote,
-          completenessReason: 'unreachable',
-          extractorUsed: 'stage4:empty-body',
-        });
       }
+    }
 
-      const meta = parseHtmlMetadata(response.body);
-      const defuddled = await runDefuddleSafely(response.body, response.finalUrl);
-
-      const title = defuddled?.title || meta.title;
-      const author = defuddled?.author || meta.author;
-      const description = defuddled?.description || meta.description;
-      const primaryText = capExtractedText(defuddled?.text || '');
-      const fallbackBodyText = capExtractedText(meta.bodyText);
-
-      // Prefer Defuddle content; fall back to visible body text if Defuddle under-extracted
-      // a valid non-article page (e.g., index/tag feed)
-      const bestText =
-        primaryText.length >= 200
-          ? primaryText
-          : fallbackBodyText.length >= 200
-            ? fallbackBodyText
-            : primaryText || fallbackBodyText;
-
-      if (bestText.length >= 200) {
-        return {
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl,
-          resolvedCanonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          title,
-          description,
-          author,
-          publishedAt: meta.publishedAt,
-          extractedText: bestText,
-          userNote,
-          completeness: 'full',
-          completenessReason: null,
-          extractorUsed: 'stage2:http+defuddle',
-        };
-      }
-
-      // If we got meaningful OG/meta description or short visible text, save as partial preview
-      const previewText = capExtractedText([description, bestText].filter(Boolean).join('\n\n'));
-      if (previewText.length > 0 && (title || description)) {
-        return {
-          rawUrl: canonical.rawUrl,
-          canonicalUrl: canonical.canonicalUrl,
-          resolvedUrl,
-          resolvedCanonicalUrl,
-          domain: canonical.domain,
-          platform: canonical.platform,
-          title,
-          description,
-          author,
-          publishedAt: meta.publishedAt,
-          extractedText: previewText,
-          userNote,
-          completeness: 'partial',
-          completenessReason: 'preview_only',
-          extractorUsed: 'stage2:http+metadata',
-        };
-      }
-
-      // Stage 4 guaranteed No-Denial floor
-      return buildStage4Fallback({
+    if (bestText.length >= 200 && !stillCloudflareBlocked) {
+      return {
         rawUrl: canonical.rawUrl,
         canonicalUrl: canonical.canonicalUrl,
-        resolvedUrl,
-        resolvedCanonicalUrl,
-        domain: canonical.domain,
+        resolvedUrl: finalResolvedUrl,
+        resolvedCanonicalUrl: finalResolvedCanonical,
+        domain: finalDomain,
         platform: canonical.platform,
         title,
         description,
         author,
-        publishedAt: meta.publishedAt,
+        publishedAt,
+        extractedText: bestText,
         userNote,
-        completenessReason: 'unreachable',
-        extractorUsed: 'stage4:no-denial',
+        completeness: 'full',
+        completenessReason: null,
+        extractorUsed,
+      };
+    }
+
+    if (stillCloudflareBlocked) {
+      return buildStage4Fallback({
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl: finalResolvedUrl,
+        resolvedCanonicalUrl: finalResolvedCanonical,
+        domain: finalDomain,
+        platform: canonical.platform,
+        title,
+        description,
+        author,
+        publishedAt,
+        userNote,
+        completenessReason: 'bot_blocked',
+        extractorUsed: 'stage4:bot-blocked',
       });
+    }
+
+    // If we got meaningful OG/meta description or short visible text, save as partial preview
+    const previewText = capExtractedText([description, bestText].filter(Boolean).join('\n\n'));
+    if (previewText.length > 0 && (title || description)) {
+      return {
+        rawUrl: canonical.rawUrl,
+        canonicalUrl: canonical.canonicalUrl,
+        resolvedUrl: finalResolvedUrl,
+        resolvedCanonicalUrl: finalResolvedCanonical,
+        domain: finalDomain,
+        platform: canonical.platform,
+        title,
+        description,
+        author,
+        publishedAt,
+        extractedText: previewText,
+        userNote,
+        completeness: 'partial',
+        completenessReason: 'preview_only',
+        extractorUsed: 'stage2:http+metadata',
+      };
+    }
+
+    // Stage 4 guaranteed No-Denial floor
+    return buildStage4Fallback({
+      rawUrl: canonical.rawUrl,
+      canonicalUrl: canonical.canonicalUrl,
+      resolvedUrl: finalResolvedUrl,
+      resolvedCanonicalUrl: finalResolvedCanonical,
+      domain: finalDomain,
+      platform: canonical.platform,
+      title,
+      description,
+      author,
+      publishedAt,
+      userNote,
+      completenessReason: 'unreachable',
+      extractorUsed: 'stage4:no-denial',
+    });
+  }
+
+  return {
+    async extract(input: ExtractInput): Promise<ExtractedContent> {
+      const userNote = input.userNote?.trim() ? input.userNote.trim() : null;
+      const canonical = canonicalizeUrl(input.rawUrl);
+
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      input.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+      let ceilingTimer: ReturnType<typeof setTimeout> | null = null;
+      const ceilingPromise = new Promise<ExtractedContent>((resolve) => {
+        ceilingTimer = setTimeout(() => {
+          controller.abort();
+          resolve(
+            buildStage4Fallback({
+              rawUrl: canonical.rawUrl,
+              canonicalUrl: canonical.canonicalUrl,
+              resolvedUrl: null,
+              resolvedCanonicalUrl: null,
+              domain: canonical.domain,
+              platform: canonical.platform,
+              userNote,
+              completenessReason: 'unreachable',
+              extractorUsed: 'stage4:ceiling-timeout',
+            }),
+          );
+        }, extractionCeilingMs);
+      });
+
+      try {
+        return await Promise.race([
+          extractWithinSignal(canonical, userNote, controller.signal),
+          ceilingPromise,
+        ]);
+      } finally {
+        if (ceilingTimer) clearTimeout(ceilingTimer);
+        input.signal?.removeEventListener('abort', onExternalAbort);
+      }
     },
   };
 }

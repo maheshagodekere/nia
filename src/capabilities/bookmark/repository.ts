@@ -10,13 +10,15 @@ import {
   type BookmarkRow,
   type CaptureRow,
 } from '../../db/schema.js';
-import type {
-  BookmarkPlatform,
-  CaptureKind,
-  CompletenessReason,
-  ExtractionCompleteness,
+import {
+  isCompletenessUpgrade,
+  type BookmarkPlatform,
+  type CaptureKind,
+  type CompletenessReason,
+  type ExtractionCompleteness,
 } from './completeness.js';
 import { queryBookmarks, type ListBookmarksQueryOptions } from './queries.js';
+import { MAX_BOOKMARK_TAGS } from './tags.js';
 
 export const DEFAULT_CAPTURE_LEASE_MS = 120_000;
 
@@ -98,10 +100,38 @@ export interface CompleteCaptureWithExistingBookmarkInput {
   readonly nowMs: number;
 }
 
+export interface EnqueueReextractOptions {
+  readonly telegramChatId?: number | null;
+  readonly telegramMessageId?: number | null;
+  readonly telegramStatusMessageId?: number | null;
+  readonly nowMs: number;
+}
+
+export interface CompleteReextractWithBookmarkInput {
+  readonly captureId: number;
+  readonly targetBookmarkId: number;
+  readonly resolvedUrl: string | null;
+  readonly title: string;
+  readonly summary: string;
+  readonly author: string | null;
+  readonly publishedAt: number | null;
+  readonly completeness: ExtractionCompleteness;
+  readonly completenessReason: CompletenessReason;
+  readonly extractorUsed: string;
+  readonly tags: readonly string[];
+  readonly nowMs: number;
+}
+
+export type CompleteReextractResult =
+  | { readonly kind: 'upgraded'; readonly bookmark: BookmarkDto }
+  | { readonly kind: 'unchanged'; readonly bookmark: BookmarkDto }
+  | { readonly kind: 'dismissed' };
+
 export interface BookmarkRepository {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
   enqueueCapture(input: EnqueueCaptureInput): CaptureRow;
+  enqueueReextract(bookmarkId: number, options: EnqueueReextractOptions): CaptureRow | null;
   getCaptureById(id: number): CaptureRow | null;
   findActiveCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
   findFailedCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
@@ -121,6 +151,7 @@ export interface BookmarkRepository {
     errorMessage: string,
     nowMs: number,
   ): void;
+  markCaptureDismissed(captureId: number, nowMs: number): void;
   retryFailedCapture(
     captureId: number,
     nowMs: number,
@@ -133,6 +164,14 @@ export interface BookmarkRepository {
   completeCaptureWithExistingBookmark(
     input: CompleteCaptureWithExistingBookmarkInput,
   ): BookmarkDto;
+  completeReextractUnchanged(
+    captureId: number,
+    targetBookmarkId: number,
+    nowMs: number,
+  ): CompleteReextractResult;
+  completeReextractWithBookmark(
+    input: CompleteReextractWithBookmarkInput,
+  ): CompleteReextractResult;
   findBookmarkByCanonicalUrl(canonicalUrl: string): BookmarkDto | null;
   getBookmarkById(id: number): BookmarkDto | null;
   appendUserNote(bookmarkId: number, note: string, nowMs: number): { bookmark: BookmarkDto; added: boolean };
@@ -247,6 +286,54 @@ export function createBookmarkRepository(
           .get();
 
         return inserted;
+      });
+    },
+
+    enqueueReextract(bookmarkId: number, options: EnqueueReextractOptions): CaptureRow | null {
+      return runInImmediateTransaction(() => {
+        const target = db.select().from(bookmarks).where(eq(bookmarks.id, bookmarkId)).get();
+        if (!target) return null;
+
+        const existingActive = db
+          .select()
+          .from(captures)
+          .where(
+            and(
+              eq(captures.canonicalUrl, target.canonicalUrl),
+              inArray(captures.status, ['queued', 'extracting', 'summarizing']),
+            ),
+          )
+          .get();
+        if (existingActive) {
+          return existingActive;
+        }
+
+        return db
+          .insert(captures)
+          .values({
+            kind: 'reextract',
+            targetBookmarkId: target.id,
+            telegramChatId: options.telegramChatId ?? null,
+            telegramMessageId: options.telegramMessageId ?? null,
+            telegramStatusMessageId: options.telegramStatusMessageId ?? null,
+            forwardOriginJson: null,
+            rawUrl: target.rawUrl,
+            canonicalUrl: target.canonicalUrl,
+            userNote: target.userNote,
+            status: 'queued',
+            workerId: null,
+            leaseExpiresAt: null,
+            attemptCount: 0,
+            nextRetryAt: null,
+            errorCode: null,
+            errorMessage: null,
+            extractedPayloadJson: null,
+            createdAt: options.nowMs,
+            updatedAt: options.nowMs,
+            completedAt: null,
+          })
+          .returning()
+          .get();
       });
     },
 
@@ -390,6 +477,23 @@ export function createBookmarkRepository(
             errorCode,
             errorMessage,
             updatedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .run();
+      });
+    },
+
+    markCaptureDismissed(captureId: number, nowMs: number): void {
+      runInImmediateTransaction(() => {
+        db.update(captures)
+          .set({
+            status: 'dismissed',
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            extractedPayloadJson: null,
+            updatedAt: nowMs,
+            completedAt: nowMs,
           })
           .where(eq(captures.id, captureId))
           .run();
@@ -660,6 +764,163 @@ export function createBookmarkRepository(
           .run();
 
         return getBookmarkByIdInternal(existing.id)!;
+      });
+    },
+
+    completeReextractUnchanged(
+      captureId: number,
+      targetBookmarkId: number,
+      nowMs: number,
+    ): CompleteReextractResult {
+      return runInImmediateTransaction(() => {
+        const existing = db
+          .select()
+          .from(bookmarks)
+          .where(eq(bookmarks.id, targetBookmarkId))
+          .get();
+        if (!existing) {
+          db.update(captures)
+            .set({
+              status: 'dismissed',
+              workerId: null,
+              leaseExpiresAt: null,
+              extractedPayloadJson: null,
+              updatedAt: nowMs,
+              completedAt: nowMs,
+            })
+            .where(eq(captures.id, captureId))
+            .run();
+          return { kind: 'dismissed' };
+        }
+
+        db.update(captures)
+          .set({
+            status: 'completed',
+            targetBookmarkId: existing.id,
+            workerId: null,
+            leaseExpiresAt: null,
+            extractedPayloadJson: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: nowMs,
+            completedAt: nowMs,
+          })
+          .where(eq(captures.id, captureId))
+          .run();
+
+        return { kind: 'unchanged', bookmark: getBookmarkByIdInternal(existing.id)! };
+      });
+    },
+
+    completeReextractWithBookmark(
+      input: CompleteReextractWithBookmarkInput,
+    ): CompleteReextractResult {
+      return runInImmediateTransaction(() => {
+        const existing = db
+          .select()
+          .from(bookmarks)
+          .where(eq(bookmarks.id, input.targetBookmarkId))
+          .get();
+        if (!existing) {
+          db.update(captures)
+            .set({
+              status: 'dismissed',
+              workerId: null,
+              leaseExpiresAt: null,
+              extractedPayloadJson: null,
+              updatedAt: input.nowMs,
+              completedAt: input.nowMs,
+            })
+            .where(eq(captures.id, input.captureId))
+            .run();
+          return { kind: 'dismissed' };
+        }
+
+        // Strict non-downgrading invariant: full (3) > partial (2) > metadata_only (1)
+        if (!isCompletenessUpgrade(existing.completeness, input.completeness)) {
+          db.update(captures)
+            .set({
+              status: 'completed',
+              targetBookmarkId: existing.id,
+              workerId: null,
+              leaseExpiresAt: null,
+              extractedPayloadJson: null,
+              errorCode: null,
+              errorMessage: null,
+              updatedAt: input.nowMs,
+              completedAt: input.nowMs,
+            })
+            .where(eq(captures.id, input.captureId))
+            .run();
+          return { kind: 'unchanged', bookmark: getBookmarkByIdInternal(existing.id)! };
+        }
+
+        // Upgrade extracted metadata + summary while ALWAYS preserving user_note verbatim
+        db.update(bookmarks)
+          .set({
+            resolvedUrl: input.resolvedUrl ?? existing.resolvedUrl,
+            title: input.title,
+            summary: input.summary,
+            author: input.author ?? existing.author,
+            publishedAt: input.publishedAt ?? existing.publishedAt,
+            completeness: input.completeness,
+            completenessReason: input.completenessReason,
+            extractorUsed: input.extractorUsed,
+            updatedAt: input.nowMs,
+          })
+          .where(eq(bookmarks.id, existing.id))
+          .run();
+
+        // Union existing Tags FIRST + newly generated Tags, capped at MAX_BOOKMARK_TAGS (5)
+        const existingTagRows = db
+          .select({ name: tags.name })
+          .from(bookmarkTags)
+          .innerJoin(tags, eq(bookmarkTags.tagId, tags.id))
+          .where(eq(bookmarkTags.bookmarkId, existing.id))
+          .all();
+        const attachedNames = new Set(existingTagRows.map((r) => r.name));
+
+        for (const candidateTag of input.tags) {
+          if (attachedNames.size >= MAX_BOOKMARK_TAGS) break;
+          if (attachedNames.has(candidateTag)) continue;
+
+          db.insert(tags)
+            .values({ name: candidateTag, createdAt: input.nowMs })
+            .onConflictDoNothing({ target: tags.name })
+            .run();
+
+          const tagRow = db.select().from(tags).where(eq(tags.name, candidateTag)).get();
+          if (tagRow) {
+            db.insert(bookmarkTags)
+              .values({
+                bookmarkId: existing.id,
+                tagId: tagRow.id,
+                createdAt: input.nowMs,
+              })
+              .onConflictDoNothing()
+              .run();
+            attachedNames.add(candidateTag);
+          }
+        }
+
+        syncBookmarksFts(db, [existing.id]);
+
+        db.update(captures)
+          .set({
+            status: 'completed',
+            targetBookmarkId: existing.id,
+            workerId: null,
+            leaseExpiresAt: null,
+            extractedPayloadJson: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: input.nowMs,
+            completedAt: input.nowMs,
+          })
+          .where(eq(captures.id, input.captureId))
+          .run();
+
+        return { kind: 'upgraded', bookmark: getBookmarkByIdInternal(existing.id)! };
       });
     },
 
