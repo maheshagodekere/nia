@@ -43,6 +43,7 @@ echo "[nia-restore] Stopping ${NIA_SERVICE}..."
 systemctl stop "$NIA_SERVICE"
 
 RESTORE_SUCCEEDED=0
+# shellcheck disable=SC2329
 cleanup_on_error() {
   if [[ "$RESTORE_SUCCEEDED" -ne 1 ]]; then
     echo "[nia-restore] Restore aborted; ${NIA_SERVICE} remains stopped. Inspect output above before starting." >&2
