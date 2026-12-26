@@ -475,6 +475,7 @@ export interface CreateUrlExtractorOptions {
   readonly extractionCeilingMs?: number;
   readonly maxTransientRetries?: number;
   readonly retryDelayMs?: number;
+  readonly onYtDlpResult?: (result: { readonly ok: boolean; readonly error?: string }) => void;
 }
 
 function resolveCanonicalDomain(
@@ -516,7 +517,7 @@ export function createUrlExtractor(
 ): UrlExtractor {
   const ports = createDefaultExtractionPorts(portsInput);
   const platformAdapters: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>> = {
-    ...createDefaultPlatformAdapters(),
+    ...createDefaultPlatformAdapters({ onYtDlpResult: options.onYtDlpResult }),
     ...(options.platformAdapters ?? {}),
   };
   const extractionCeilingMs = options.extractionCeilingMs ?? DEFAULT_EXTRACTION_CEILING_MS;

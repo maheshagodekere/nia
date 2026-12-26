@@ -16,6 +16,16 @@ import { createShellApp } from './http.js';
 import type { LlmClient } from './llm.js';
 import { createShellLogger, type ShellLogger } from './logger.js';
 import {
+  collectShellStatusReport,
+  createOpsMonitor,
+  formatStatusHtml,
+  type DiskStatsProvider,
+  type HealthcheckPingFetch,
+  type MemoryStatsProvider,
+  type OpsMonitor,
+  type ShellStatusReport,
+} from './ops.js';
+import {
   createShutdownCoordinator,
   type ShutdownCleanupHook,
   type ShutdownCoordinator,
@@ -34,6 +44,19 @@ import {
   type TelegramLogger,
   type TelegramPoller,
 } from './telegram.js';
+
+export interface AssistantShellOpsOptions {
+  readonly databasePath?: string;
+  readonly dataDir?: string;
+  readonly backupDir?: string;
+  readonly healthcheckPingUrl?: string;
+  readonly healthcheckIntervalMs?: number;
+  readonly opsCheckIntervalMs?: number;
+  readonly alertCooldownMs?: number;
+  readonly getDiskStats?: DiskStatsProvider;
+  readonly getMemoryStats?: MemoryStatsProvider;
+  readonly pingFetch?: HealthcheckPingFetch;
+}
 
 export interface AssistantShellRuntimeOptions {
   readonly db: NiaDatabase;
@@ -65,6 +88,8 @@ export interface AssistantShellRuntimeOptions {
   readonly telegramLogger?: TelegramLogger;
   /** Optional additional Capabilities registered statically after Bookmark. */
   readonly extraCapabilities?: readonly Capability[];
+  /** Operational health & alerting options (Ticket #26). */
+  readonly ops?: AssistantShellOpsOptions;
 }
 
 export interface AssistantShellRuntime {
@@ -75,8 +100,10 @@ export interface AssistantShellRuntime {
   readonly bookmarkCapability: BookmarkCapabilityInstance;
   readonly telegramPoller: TelegramPoller;
   readonly telegramPacer?: TelegramPacer;
+  readonly opsMonitor: OpsMonitor;
   readonly shutdownCoordinator: ShutdownCoordinator;
   registerCleanupHook(name: string, run: () => Promise<void> | void): () => void;
+  getStatusReport(): Promise<ShellStatusReport>;
   pollOnce(signal?: AbortSignal): Promise<number>;
   drainCaptures(): Promise<number>;
   start(): Promise<void>;
@@ -92,6 +119,7 @@ export function createAssistantShell(
   options: AssistantShellRuntimeOptions,
 ): AssistantShellRuntime {
   const clock = options.clock ?? systemClock;
+  const startedAt = clock.now();
   const eventBus = createShellEventBus();
   const logger = options.logger ?? createShellLogger({ level: 'silent' });
   const sseShutdownController = new AbortController();
@@ -115,10 +143,54 @@ export function createAssistantShell(
     ? telegramPacer.createStatusReplyFactory()
     : createTelegramStatusReplyFactory(options.telegram);
 
+  let telegramPollerRef: TelegramPoller | null = null;
+  let capabilitiesRef: readonly Capability[] = [];
+
+  const getStatusReport = (): Promise<ShellStatusReport> =>
+    collectShellStatusReport({
+      sqlite: options.sqlite,
+      capabilities: capabilitiesRef,
+      getPollerHealth: () =>
+        telegramPollerRef
+          ? telegramPollerRef.getHealth()
+          : {
+              running: false,
+              lastPollAt: null,
+              lastUpdateId: null,
+              conflictStreak: 0,
+              consecutiveErrors: 0,
+              lastError: null,
+              lastErrorAt: null,
+            },
+      clock,
+      startedAt,
+      databasePath: options.ops?.databasePath,
+      dataDir: options.ops?.dataDir,
+      backupDir: options.ops?.backupDir,
+      getDiskStats: options.ops?.getDiskStats,
+      getMemoryStats: options.ops?.getMemoryStats,
+    });
+
+  const opsMonitor = createOpsMonitor({
+    sqlite: options.sqlite,
+    telegram: interactiveTelegram,
+    allowedTelegramUserId: options.allowedTelegramUserId,
+    getStatusReport,
+    clock,
+    logger,
+    cooldownMs: options.ops?.alertCooldownMs,
+    opsCheckIntervalMs: options.ops?.opsCheckIntervalMs,
+    healthcheckPingUrl: options.ops?.healthcheckPingUrl,
+    healthcheckIntervalMs: options.ops?.healthcheckIntervalMs,
+    pingFetch: options.ops?.pingFetch,
+  });
+
+  const monitoredLlm = opsMonitor.wrapLlmClient(options.llm);
+
   const bookmarkCapability = createBookmarkCapability({
     db: options.db,
     sqlite: options.sqlite,
-    llm: options.llm,
+    llm: monitoredLlm,
     eventBus,
     telegram: interactiveTelegram,
     statusReplies,
@@ -129,12 +201,16 @@ export function createAssistantShell(
     autoStartWorker: options.autoStartWorkers,
     sleep: options.sleep,
     random: options.random,
+    onOpsAlert: (alert) => {
+      void opsMonitor.recordCapabilityAlert(alert);
+    },
   });
 
   const capabilities: readonly Capability[] = [
     bookmarkCapability,
     ...(options.extraCapabilities ?? []),
   ];
+  capabilitiesRef = capabilities;
 
   const app = createShellApp({
     sqlite: options.sqlite,
@@ -146,6 +222,7 @@ export function createAssistantShell(
     authMiddleware: options.authMiddleware,
     logger,
     shutdownSignal: sseShutdownController.signal,
+    getStatusReport,
   });
 
   const telegramPoller = createTelegramPoller({
@@ -159,9 +236,15 @@ export function createAssistantShell(
     dashboardBaseUrl: options.dashboardBaseUrl,
     clock,
     logger: options.telegramLogger,
+    onPollError: (event) => {
+      void opsMonitor.recordPollerError(event);
+    },
+    formatStatusHtml: async () => formatStatusHtml(await getStatusReport(), capabilities),
   });
+  telegramPollerRef = telegramPoller;
 
   const initialCleanupHooks: ShutdownCleanupHook[] = [
+    { name: 'ops-monitor', run: () => opsMonitor.stop() },
     ...(telegramPacer
       ? [{ name: 'telegram-pacer', run: () => telegramPacer.stop() }]
       : []),
@@ -197,10 +280,12 @@ export function createAssistantShell(
     bookmarkCapability,
     telegramPoller,
     telegramPacer,
+    opsMonitor,
     shutdownCoordinator,
     registerCleanupHook(name: string, run: () => Promise<void> | void) {
       return shutdownCoordinator.registerCleanupHook(name, run);
     },
+    getStatusReport,
     pollOnce(signal?: AbortSignal) {
       return telegramPoller.pollOnce(signal);
     },
@@ -215,6 +300,9 @@ export function createAssistantShell(
         }
       }
       await telegramPoller.start();
+      if (options.autoStartWorkers !== false) {
+        opsMonitor.start();
+      }
     },
     stop(reason?: string) {
       return shutdownCoordinator.shutdown(reason);

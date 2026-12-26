@@ -375,6 +375,23 @@ export class HttpTelegramApiClient implements TelegramApiClient {
   }
 }
 
+export interface TelegramPollerHealth {
+  readonly running: boolean;
+  readonly lastPollAt: number | null;
+  readonly lastUpdateId: number | null;
+  readonly conflictStreak: number;
+  readonly consecutiveErrors: number;
+  readonly lastError: string | null;
+  readonly lastErrorAt: number | null;
+}
+
+export interface TelegramPollErrorEvent {
+  readonly status?: number;
+  readonly message: string;
+  readonly conflictStreak: number;
+  readonly consecutiveErrors: number;
+}
+
 export interface TelegramPollerOptions {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
@@ -388,6 +405,8 @@ export interface TelegramPollerOptions {
   readonly logger?: TelegramLogger;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly pollTimeoutSeconds?: number;
+  readonly onPollError?: (event: TelegramPollErrorEvent) => void;
+  readonly formatStatusHtml?: () => Promise<string> | string;
 }
 
 export interface TelegramPoller {
@@ -395,6 +414,7 @@ export interface TelegramPoller {
   start(): Promise<void>;
   stop(): Promise<void>;
   getLastUpdateId(): number | null;
+  getHealth(): TelegramPollerHealth;
 }
 
 function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -436,6 +456,11 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
   let running = false;
   let loopController: AbortController | null = null;
   let loopPromise: Promise<void> | null = null;
+  let lastPollAt: number | null = null;
+  let conflictStreak = 0;
+  let consecutiveErrors = 0;
+  let lastError: string | null = null;
+  let lastErrorAt: number | null = null;
 
   function readPersistedUpdateId(): number | null {
     const row = options.db
@@ -625,6 +650,16 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
       if (parsedCmd.command === 'status') {
         commitOffsetOnly(update.update_id);
         offsetCommitted = true;
+        if (options.formatStatusHtml) {
+          const html = await options.formatStatusHtml();
+          await options.telegram.sendMessage({
+            chat_id: message.chat.id,
+            text: html,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+          });
+          return;
+        }
         const lines = ['Nia status: OK'];
         for (const cap of options.capabilities) {
           if (cap.getStatus) {
@@ -681,15 +716,46 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
 
   async function pollOnce(signal?: AbortSignal): Promise<number> {
     const lastId = readPersistedUpdateId();
-    const updates = await options.telegram.getUpdates(
-      {
-        offset: lastId !== null ? lastId + 1 : undefined,
-        timeout: pollTimeoutSeconds,
-        limit: 100,
-        allowed_updates: ['message', 'callback_query'],
-      },
-      signal,
-    );
+    let updates: TelegramUpdate[];
+    try {
+      updates = await options.telegram.getUpdates(
+        {
+          offset: lastId !== null ? lastId + 1 : undefined,
+          timeout: pollTimeoutSeconds,
+          limit: 100,
+          allowed_updates: ['message', 'callback_query'],
+        },
+        signal,
+      );
+    } catch (error) {
+      const isAbort =
+        signal?.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        (error instanceof Error && error.name === 'AbortError');
+      if (!isAbort) {
+        consecutiveErrors += 1;
+        const status = error instanceof TelegramApiError ? error.status : undefined;
+        if (status === 409) {
+          conflictStreak += 1;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        lastError = message;
+        lastErrorAt = clock.now();
+        options.onPollError?.({
+          status,
+          message,
+          conflictStreak,
+          consecutiveErrors,
+        });
+      }
+      throw error;
+    }
+
+    lastPollAt = clock.now();
+    conflictStreak = 0;
+    consecutiveErrors = 0;
+    lastError = null;
+    lastErrorAt = null;
 
     let processed = 0;
     for (const update of updates) {
@@ -703,6 +769,17 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
   return {
     pollOnce,
     getLastUpdateId: readPersistedUpdateId,
+    getHealth(): TelegramPollerHealth {
+      return {
+        running,
+        lastPollAt,
+        lastUpdateId: readPersistedUpdateId(),
+        conflictStreak,
+        consecutiveErrors,
+        lastError,
+        lastErrorAt,
+      };
+    },
     async start(): Promise<void> {
       if (running) return;
       running = true;
@@ -719,16 +796,13 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
       loopController = new AbortController();
       const signal = loopController.signal;
       loopPromise = (async () => {
-        let conflictStreak = 0;
         while (running && !signal.aborted) {
           try {
             await pollOnce(signal);
-            conflictStreak = 0;
           } catch (error) {
             if (signal.aborted || !running) break;
             if (error instanceof TelegramApiError && error.status === 409) {
-              conflictStreak += 1;
-              const backoffMs = Math.min(30_000, 5_000 * 2 ** (conflictStreak - 1));
+              const backoffMs = Math.min(30_000, 5_000 * 2 ** Math.max(0, conflictStreak - 1));
               logger.error(
                 'Telegram getUpdates 409 Conflict — another bot poller or webhook is active; backing off',
                 {

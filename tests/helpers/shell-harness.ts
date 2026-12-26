@@ -9,11 +9,13 @@ import type {
 import type { RandomFn } from '../../src/capabilities/bookmark/worker.js';
 import type { DnsLookup } from '../../src/capabilities/bookmark/url.js';
 import type { NiaDatabase } from '../../src/db/index.js';
+import type { ShellAuthOptions } from '../../src/shell/auth.js';
 import type { Capability, CapabilityCommand } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { FakeLlmClient, type FakeLlmHandler, type LlmClient } from '../../src/shell/llm.js';
 import {
   createAssistantShell,
+  type AssistantShellOpsOptions,
   type AssistantShellRuntime,
 } from '../../src/shell/runtime.js';
 import type { TelegramPacerOptions } from '../../src/shell/telegram-pacer.js';
@@ -140,6 +142,8 @@ export interface ShellTestHarnessOptions {
   readonly telegramPacer?: Omit<TelegramPacerOptions, 'telegram'> | false;
   readonly telegramLogger?: TelegramLogger;
   readonly random?: RandomFn;
+  readonly auth?: ShellAuthOptions;
+  readonly ops?: AssistantShellOpsOptions;
 }
 
 export interface ShellTestHarness {
@@ -212,6 +216,11 @@ export function createShellTestHarness(
     platformAdapters: options.platformAdapters,
     extraCapabilities: options.extraCapabilities,
     staticDir: options.staticDir,
+    auth: options.auth,
+    ops: {
+      databasePath: testDb.dbPath,
+      ...options.ops,
+    },
     sseHeartbeatMs: 0,
     autoStartWorkers: false,
     telegramPacer: options.telegramPacer ?? false,

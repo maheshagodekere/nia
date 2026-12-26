@@ -42,10 +42,17 @@ export interface CapabilityTelegramSurface {
   ): Promise<void>;
 }
 
+export interface CapabilityOpsAlert {
+  readonly key: string;
+  readonly severity: 'warning' | 'critical';
+  readonly message: string;
+}
+
 export interface CapabilityStatus {
   readonly ok: boolean;
   readonly summary?: string;
   readonly metrics?: Record<string, unknown>;
+  readonly alerts?: readonly CapabilityOpsAlert[];
 }
 
 export interface Capability {

@@ -646,8 +646,15 @@ export const TagDashboard: React.FC = () => {
             {activeFilterCount > 0 && (
               <span className="va-mobile-badge">{activeFilterCount}</span>
             )}
-            {failedCaptures.length > 0 && (
-              <span className="va-mobile-failed-dot" title={`${failedCaptures.length} Failed Captures`} />
+            {(failedCaptures.length > 0 || opsWarnings.length > 0) && (
+              <span
+                className="va-mobile-failed-dot"
+                title={
+                  failedCaptures.length > 0
+                    ? `${failedCaptures.length} Failed Captures`
+                    : `${opsWarnings.length} health warnings`
+                }
+              />
             )}
           </button>
 

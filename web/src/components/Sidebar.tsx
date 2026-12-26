@@ -196,7 +196,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Subtle ops health warnings slot (e.g. stale backup, low disk) */}
       {opsWarnings.length > 0 && (
-        <div className="va-ops-warnings" role="status">
+        <div className="va-ops-warnings" role="status" data-testid="ops-warnings">
           {opsWarnings.map((w) => (
             <div key={w.id} className="va-ops-warning-item">
               <AlertIcon size={13} />
