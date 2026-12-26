@@ -29,7 +29,7 @@ interface MinimalPlaywrightPage {
   url(): string;
   waitForSelector(selector: string, options?: { timeout?: number }): Promise<unknown>;
   getByText(text: string | RegExp): MinimalPlaywrightLocator;
-  getByRole(role: string, options?: { name?: string | RegExp }): MinimalPlaywrightLocator;
+  getByRole(role: string, options?: { name?: string | RegExp; exact?: boolean }): MinimalPlaywrightLocator;
   getByPlaceholder(text: string | RegExp): MinimalPlaywrightLocator;
   getByLabel(text: string | RegExp): MinimalPlaywrightLocator;
   locator(selector: string): MinimalPlaywrightLocator;
@@ -41,7 +41,7 @@ interface MinimalPlaywrightLocator {
   fill(value: string): Promise<void>;
   press(key: string): Promise<void>;
   waitFor(options?: { state?: 'visible' | 'hidden' | 'detached'; timeout?: number }): Promise<void>;
-  getByRole(role: string, options?: { name?: string | RegExp }): MinimalPlaywrightLocator;
+  getByRole(role: string, options?: { name?: string | RegExp; exact?: boolean }): MinimalPlaywrightLocator;
   getByLabel(text: string | RegExp): MinimalPlaywrightLocator;
 }
 
@@ -213,19 +213,19 @@ async function runSmokeTest(): Promise<void> {
 
     // 3. Inline + Tag add and × remove persist across reload
     const rustCard = page.locator('article').first();
-    await rustCard.getByRole('button', { name: 'Tag' }).click();
+    await rustCard.getByRole('button', { name: 'Tag', exact: true }).click();
     await rustCard.getByLabel('Add Tag name').fill('async-io');
-    await rustCard.getByRole('button', { name: 'Add' }).click();
-    await rustCard.getByRole('button', { name: '#async-io' }).waitFor({ state: 'visible', timeout: 10000 });
+    await rustCard.getByRole('button', { name: 'Add', exact: true }).click();
+    await rustCard.getByRole('button', { name: '#async-io', exact: true }).waitFor({ state: 'visible', timeout: 10000 });
 
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await page.locator('article').first().getByRole('button', { name: '#async-io' }).waitFor({
+    await page.locator('article').first().getByRole('button', { name: '#async-io', exact: true }).waitFor({
       state: 'visible',
       timeout: 10000,
     });
 
-    await page.locator('article').first().getByRole('button', { name: 'Remove tag async-io' }).click();
-    await page.locator('article').first().getByRole('button', { name: '#async-io' }).waitFor({
+    await page.locator('article').first().getByRole('button', { name: 'Remove tag async-io', exact: true }).click();
+    await page.locator('article').first().getByRole('button', { name: '#async-io', exact: true }).waitFor({
       state: 'hidden',
       timeout: 10000,
     });
