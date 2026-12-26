@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { openDatabase, runMigrations } from './db/index.js';
 import { loadConfigOrExit } from './shell/config.js';
-import type { LlmClient } from './shell/llm.js';
+import { createLlmClientFromConfig } from './shell/gemini-llm.js';
 import { createAssistantShell } from './shell/runtime.js';
 import { HttpTelegramApiClient } from './shell/telegram.js';
 
@@ -13,16 +13,6 @@ const DEFAULT_STATIC_DIR = path.resolve(
   '../dist/web',
 );
 
-function createUnconfiguredProductionLlmClient(): LlmClient {
-  return {
-    async generateStructured() {
-      throw new Error(
-        'Production GeminiLlmClient is not yet wired (implemented in Ticket #21).',
-      );
-    },
-  };
-}
-
 async function main(): Promise<void> {
   const config = loadConfigOrExit(process.env);
   const dbHandle = openDatabase(config.databasePath);
@@ -30,7 +20,7 @@ async function main(): Promise<void> {
 
   const staticDir = fs.existsSync(DEFAULT_STATIC_DIR) ? DEFAULT_STATIC_DIR : undefined;
   const telegram = new HttpTelegramApiClient(config.telegramBotToken);
-  const llm = createUnconfiguredProductionLlmClient();
+  const llm = createLlmClientFromConfig(config);
 
   const shell = createAssistantShell({
     db: dbHandle.db,

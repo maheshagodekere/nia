@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { ExtractedContent } from '../../../src/capabilities/bookmark/extractor.js';
-import { createBookmarkSummarizer } from '../../../src/capabilities/bookmark/summarizer.js';
-import { normalizeTag, normalizeTags } from '../../../src/capabilities/bookmark/tags.js';
+import {
+  MAX_ACTIVE_TAGS_IN_PROMPT,
+  MAX_SUMMARY_CHARS,
+  MAX_TITLE_CHARS,
+  createBookmarkSummarizer,
+} from '../../../src/capabilities/bookmark/summarizer.js';
+import {
+  BANNED_FILLER_TAGS,
+  normalizeTag,
+  normalizeTags,
+} from '../../../src/capabilities/bookmark/tags.js';
 import { FakeLlmClient } from '../../../src/shell/llm.js';
 
 function makeExtracted(overrides: Partial<ExtractedContent> = {}): ExtractedContent {
@@ -45,6 +54,57 @@ describe('Shared Tag normalizer', () => {
       existing,
     );
     expect(normalized).toEqual(['databases', 'local-first', 'sqlite', 'wal-mode', 'typescript']);
+  });
+
+  it('drops every banned filler stop-tag including decorated variants', () => {
+    const expectedBanned = [
+      'article',
+      'blog',
+      'bookmark',
+      'general',
+      'interesting',
+      'link',
+      'misc',
+      'other',
+      'post',
+      'read-later',
+      'url',
+      'video',
+      'website',
+    ];
+    expect([...BANNED_FILLER_TAGS].sort()).toEqual(expectedBanned.sort());
+
+    for (const banned of expectedBanned) {
+      expect(normalizeTag(banned)).toBeNull();
+      expect(normalizeTag(`#${banned.toUpperCase()}`)).toBeNull();
+      expect(normalizeTag(`  ${banned.replace('-', '_')}  `)).toBeNull();
+    }
+  });
+
+  it('enforces max 3 words, 32-char cap without trailing hyphens, empty/symbol null handling, and post-snap dedup', () => {
+    expect(normalizeTag('')).toBeNull();
+    expect(normalizeTag('   ###!!!   ')).toBeNull();
+    expect(normalizeTag('###Resumé_Naïve/Über')).toBe('resume-naive-uber');
+    expect(normalizeTag('ci/cd pipeline automation extra')).toBe('ci-cd-pipeline');
+
+    // 32-char boundary where index 31 would land on a hyphen
+    const longInput = 'abcdefghij-klmnopqrst-uvwxyz123456';
+    const result = normalizeTag(longInput);
+    expect(result).not.toBeNull();
+    expect(result!.length).toBeLessThanOrEqual(32);
+    expect(result!.endsWith('-')).toBe(false);
+
+    // 32nd char literally a hyphen: 15 + 1 + 15 + 1 = 32 ("aaaaaaaaaaaaaaa-bbbbbbbbbbbbbbb-c")
+    const hyphenAt32 = 'aaaaaaaaaaaaaaa-bbbbbbbbbbbbbbb-ccccc';
+    expect(normalizeTag(hyphenAt32)).toBe('aaaaaaaaaaaaaaa-bbbbbbbbbbbbbbb');
+
+    // Singular/plural snap in both directions and hyphenless dedup within same batch
+    expect(normalizeTag('databases', ['database'])).toBe('database');
+    expect(normalizeTag('database', ['databases'])).toBe('databases');
+    expect(normalizeTag('self-hosting', ['selfhosting'])).toBe('selfhosting');
+    expect(
+      normalizeTags(['local-first', 'localfirst', 'Local_First', 'databases', 'database'], []),
+    ).toEqual(['local-first', 'databases']);
   });
 });
 
@@ -135,5 +195,31 @@ describe('BookmarkSummarizer', () => {
     expect(fakeLlm.calls).toHaveLength(1);
     expect(result.skippedLlm).toBe(false);
     expect(result.tags).toEqual(['networking', 'homelab']);
+  });
+
+  it('enforces app-level title (120) and summary (1000) length caps, truncates existing_tags at 300, and appends correctiveHint on corrective retries', async () => {
+    const fakeLlm = new FakeLlmClient(() => ({
+      title: 'T'.repeat(200),
+      summary: 'S'.repeat(1500),
+      tags: ['systems', 'sqlite'],
+    }));
+
+    const existingTags = Array.from({ length: 350 }, (_, i) => `tag-${String(i + 1).padStart(3, '0')}`);
+    const summarizer = createBookmarkSummarizer({ llm: fakeLlm });
+    const result = await summarizer.summarize({
+      extracted: makeExtracted(),
+      existingTags,
+      correctiveHint: 'Previous response missed required "tags" array.',
+    });
+
+    expect(result.title.length).toBeLessThanOrEqual(MAX_TITLE_CHARS);
+    expect(result.title.endsWith('…')).toBe(true);
+    expect(result.summary.length).toBeLessThanOrEqual(MAX_SUMMARY_CHARS);
+    expect(result.summary.endsWith('…')).toBe(true);
+
+    const call = fakeLlm.calls[0]!;
+    expect(call.userPrompt).toContain(`tag-${String(MAX_ACTIVE_TAGS_IN_PROMPT).padStart(3, '0')}`);
+    expect(call.userPrompt).not.toContain('tag-301');
+    expect(call.userPrompt).toContain('Previous response missed required "tags" array.');
   });
 });

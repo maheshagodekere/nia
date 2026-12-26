@@ -1,6 +1,6 @@
 export const MAX_BOOKMARK_TAGS = 5;
 
-const BANNED_FILLER_TAGS = new Set([
+export const BANNED_FILLER_TAGS: ReadonlySet<string> = new Set([
   'article',
   'blog',
   'bookmark',
