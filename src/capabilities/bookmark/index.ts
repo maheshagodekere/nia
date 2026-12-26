@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
+import type { CaptureRow } from '../../db/schema.js';
 import type { NiaDatabase } from '../../db/index.js';
 import type { Capability } from '../../shell/capability.js';
 import { systemClock, type Clock } from '../../shell/clock.js';
@@ -24,7 +25,12 @@ import {
   formatBookmarkCardHtml,
   formatCaptureStageText,
 } from './telegram-format.js';
-import { createCaptureWorker, type CaptureWorker } from './worker.js';
+import {
+  createCaptureWorker,
+  type CaptureWorker,
+  type RandomFn,
+  type SleepFn,
+} from './worker.js';
 
 export interface BookmarkCapabilityDeps {
   readonly db: NiaDatabase;
@@ -37,11 +43,15 @@ export interface BookmarkCapabilityDeps {
   readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
   readonly dashboardBaseUrl?: string;
   readonly autoStartWorker?: boolean;
+  readonly sleep?: SleepFn;
+  readonly random?: RandomFn;
 }
 
 export interface BookmarkCapabilityInstance extends Capability {
   readonly repository?: BookmarkRepository;
   readonly worker?: CaptureWorker;
+  retryFailedCapture?(captureId: number): CaptureRow | null;
+  dismissFailedCapture?(captureId: number): CaptureRow | null;
 }
 
 export function createBookmarkCapability(
@@ -98,6 +108,8 @@ export function createBookmarkCapability(
     statusReplies,
     clock,
     dashboardBaseUrl: deps.dashboardBaseUrl,
+    sleep: deps.sleep,
+    random: deps.random,
   });
 
   const router = createBookmarkRouter({ repository });
@@ -175,6 +187,20 @@ export function createBookmarkCapability(
             if (inFlight) {
               results.push({ kind: 'already_queued', domain: urlItem.domain });
               continue;
+            }
+
+            // Re-forwarding a previously failed URL merges any new userNote and resets to queued (ADR-0007)
+            const failed = repository.findFailedCaptureByCanonicalUrl(urlItem.canonicalUrl);
+            if (failed) {
+              const retried = repository.retryFailedCapture(failed.id, nowMs, intake.userNote);
+              if (retried) {
+                results.push({
+                  kind: 'enqueued',
+                  captureId: retried.id,
+                  domain: urlItem.domain,
+                });
+                continue;
+              }
             }
 
             const created = repository.enqueueCapture({
@@ -257,7 +283,31 @@ export function createBookmarkCapability(
         }
       },
     },
+    retryFailedCapture(captureId: number): CaptureRow | null {
+      const updated = repository.retryFailedCapture(captureId, clock.now());
+      if (!updated) return null;
+      deps.eventBus.emit('bookmark:capture_updated', {
+        captureId: updated.id,
+        status: 'queued',
+        canonicalUrl: updated.canonicalUrl,
+      });
+      if (deps.autoStartWorker !== false) {
+        worker.notify();
+      }
+      return updated;
+    },
+    dismissFailedCapture(captureId: number): CaptureRow | null {
+      const updated = repository.dismissFailedCapture(captureId, clock.now());
+      if (!updated) return null;
+      deps.eventBus.emit('bookmark:capture_updated', {
+        captureId: updated.id,
+        status: 'dismissed',
+        canonicalUrl: updated.canonicalUrl,
+      });
+      return updated;
+    },
     start() {
+      repository.recoverInterruptedCaptures(clock.now());
       if (deps.autoStartWorker !== false) {
         worker.start();
       }

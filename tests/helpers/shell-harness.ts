@@ -6,6 +6,7 @@ import type {
   PlatformExtractorAdapter,
   SubprocessRunner,
 } from '../../src/capabilities/bookmark/extractor.js';
+import type { RandomFn } from '../../src/capabilities/bookmark/worker.js';
 import type { DnsLookup } from '../../src/capabilities/bookmark/url.js';
 import type { NiaDatabase } from '../../src/db/index.js';
 import type { Capability, CapabilityCommand } from '../../src/shell/capability.js';
@@ -134,6 +135,7 @@ export interface ShellTestHarnessOptions {
   readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
   readonly extraCapabilities?: readonly Capability[];
   readonly staticDir?: string;
+  readonly random?: RandomFn;
 }
 
 export interface ShellTestHarness {
@@ -145,6 +147,7 @@ export interface ShellTestHarness {
   readonly llm: LlmClient;
   readonly allowedUserId: number;
   readonly shell: AssistantShellRuntime;
+  readonly recordedRetryDelays: number[];
   pollOnce(): Promise<number>;
   drainCaptures(): Promise<number>;
   request(input: string | URL | Request, init?: RequestInit): Promise<Response>;
@@ -186,6 +189,8 @@ export function createShellTestHarness(
       body: '<!doctype html><html><head><title>Default Page</title></head><body><article><p>Default test content long enough to exceed the two hundred character threshold for full article extraction inside the reusable Assistant Shell composition root test harness.</p></article></body></html>',
     }));
 
+  const recordedRetryDelays: number[] = [];
+
   const shell = createAssistantShell({
     db: testDb.db,
     sqlite: testDb.sqlite,
@@ -205,6 +210,11 @@ export function createShellTestHarness(
     staticDir: options.staticDir,
     sseHeartbeatMs: 0,
     autoStartWorkers: false,
+    sleep: async (ms) => {
+      recordedRetryDelays.push(ms);
+      clock.advance(ms);
+    },
+    random: options.random ?? (() => 0.5),
   });
 
   let cleaned = false;
@@ -218,6 +228,7 @@ export function createShellTestHarness(
     llm,
     allowedUserId,
     shell,
+    recordedRetryDelays,
     pollOnce() {
       return shell.pollOnce();
     },
