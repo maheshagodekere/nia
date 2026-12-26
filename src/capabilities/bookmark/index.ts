@@ -9,6 +9,7 @@ import type { LlmClient } from '../../shell/llm.js';
 import {
   createTelegramStatusReplyFactory,
   type TelegramApiClient,
+  type TelegramStatusReplyFactory,
 } from '../../shell/telegram.js';
 import {
   createUrlExtractor,
@@ -23,9 +24,13 @@ import { createBookmarkRouter } from './router.js';
 import { createBookmarkSummarizer } from './summarizer.js';
 import {
   extractUrlsAndNoteFromMessage,
+  formatAlreadySavedHeader,
   formatBookmarkCardHtml,
   formatCaptureStageText,
+  MAX_URLS_PER_MESSAGE,
+  parseBareTagShortcut,
 } from './telegram-format.js';
+import { createBookmarkTelegramRecall } from './telegram-recall.js';
 import {
   createCaptureWorker,
   type CaptureWorker,
@@ -39,6 +44,7 @@ export interface BookmarkCapabilityDeps {
   readonly llm: LlmClient;
   readonly eventBus: ShellEventBus;
   readonly telegram?: TelegramApiClient;
+  readonly statusReplies?: TelegramStatusReplyFactory;
   readonly clock?: Clock;
   readonly extractionPorts?: Partial<ExtractionPorts>;
   readonly platformAdapters?: Partial<Record<BookmarkPlatform, PlatformExtractorAdapter>>;
@@ -97,9 +103,9 @@ export function createBookmarkCapability(
     platformAdapters: deps.platformAdapters,
   });
   const summarizer = createBookmarkSummarizer({ llm: deps.llm });
-  const statusReplies = deps.telegram
-    ? createTelegramStatusReplyFactory(deps.telegram)
-    : undefined;
+  const statusReplies =
+    deps.statusReplies ??
+    (deps.telegram ? createTelegramStatusReplyFactory(deps.telegram) : undefined);
 
   const worker = createCaptureWorker({
     repository,
@@ -111,6 +117,17 @@ export function createBookmarkCapability(
     dashboardBaseUrl: deps.dashboardBaseUrl,
     sleep: deps.sleep,
     random: deps.random,
+  });
+
+  const recall = createBookmarkTelegramRecall({
+    db: deps.db,
+    sqlite: deps.sqlite,
+    repository,
+    worker,
+    eventBus: deps.eventBus,
+    clock,
+    dashboardBaseUrl: deps.dashboardBaseUrl,
+    autoStartWorker: deps.autoStartWorker,
   });
 
   const housekeeper = createCaptureHousekeeper({
@@ -150,14 +167,29 @@ export function createBookmarkCapability(
       match(update) {
         if (!update.message) return false;
         const intake = extractUrlsAndNoteFromMessage(update.message);
-        return intake.urls.length > 0;
+        if (intake.urls.length > 0) return true;
+        return parseBareTagShortcut(update.message.text) !== null;
+      },
+      async handleCommand(command, args, update, ctx) {
+        if (!ctx) return;
+        await recall.handleCommand(command, args, update, ctx);
+      },
+      async handleCallback(callbackData, update, ctx) {
+        if (!ctx) return;
+        await recall.handleCallback(callbackData, update, ctx);
       },
       async handleMessage(update, ctx) {
         const message = update.message;
         if (!message || !ctx) return;
 
         const intake = extractUrlsAndNoteFromMessage(message);
-        if (intake.urls.length === 0) return;
+        if (intake.urls.length === 0) {
+          const bareTag = parseBareTagShortcut(message.text);
+          if (bareTag) {
+            await recall.handleBareTagShortcut(bareTag, update, ctx);
+          }
+          return;
+        }
 
         const nowMs = clock.now();
         const forwardOriginJson = message.forward_origin
@@ -166,8 +198,9 @@ export function createBookmarkCapability(
 
         type IntakeDecision =
           | { readonly kind: 'enqueued'; readonly captureId: number; readonly domain: string }
+          | { readonly kind: 'replayed'; readonly captureId: number; readonly needsStatusReply: boolean; readonly domain: string }
           | { readonly kind: 'already_saved'; readonly bookmarkId: number; readonly noteAdded: boolean }
-          | { readonly kind: 'already_queued'; readonly domain: string };
+          | { readonly kind: 'already_queued'; readonly domain: string; readonly noteAdded: boolean };
 
         // Atomic commit: enqueue Captures + advance shell_state['telegram.last_update_id']
         // in ONE SQLite BEGIN IMMEDIATE transaction (ADR-0007).
@@ -175,6 +208,27 @@ export function createBookmarkCapability(
           const results: IntakeDecision[] = [];
 
           for (const urlItem of intake.urls) {
+            // 1. Crash-replay idempotency: (telegram_chat_id, telegram_message_id, canonical_url)
+            const replayed = repository.findCaptureByReplayKey(
+              message.chat.id,
+              message.message_id,
+              urlItem.canonicalUrl,
+            );
+            if (replayed) {
+              const isStillActive =
+                replayed.status === 'queued' ||
+                replayed.status === 'extracting' ||
+                replayed.status === 'summarizing';
+              results.push({
+                kind: 'replayed',
+                captureId: replayed.id,
+                needsStatusReply: isStillActive && replayed.telegramStatusMessageId === null,
+                domain: urlItem.domain,
+              });
+              continue;
+            }
+
+            // 2. Existing saved Bookmark -> immediate recall (+ distinct userNote append)
             const existingBookmark = repository.findBookmarkByCanonicalUrl(urlItem.canonicalUrl);
             if (existingBookmark) {
               if (intake.userNote) {
@@ -198,26 +252,43 @@ export function createBookmarkCapability(
               continue;
             }
 
+            // 3. Active in-flight Capture -> Already queued (+ merge new userNote)
             const inFlight = repository.findActiveCaptureByCanonicalUrl(urlItem.canonicalUrl);
             if (inFlight) {
-              results.push({ kind: 'already_queued', domain: urlItem.domain });
+              const { added } = repository.mergeActiveCaptureUserNote(
+                inFlight.id,
+                intake.userNote,
+                nowMs,
+              );
+              results.push({
+                kind: 'already_queued',
+                domain: urlItem.domain,
+                noteAdded: added,
+              });
               continue;
             }
 
-            // Re-forwarding a previously failed URL merges any new userNote and resets to queued (ADR-0007)
+            // 4. Existing failed Capture -> merge userNote and reset that row to queued (ADR-0007)
             const failed = repository.findFailedCaptureByCanonicalUrl(urlItem.canonicalUrl);
             if (failed) {
-              const retried = repository.retryFailedCapture(failed.id, nowMs, intake.userNote);
-              if (retried) {
+              const reset = repository.requeueFailedCapture(failed.id, {
+                additionalUserNote: intake.userNote,
+                telegramChatId: message.chat.id,
+                telegramMessageId: message.message_id,
+                telegramStatusMessageId: null,
+                nowMs,
+              });
+              if (reset) {
                 results.push({
                   kind: 'enqueued',
-                  captureId: retried.id,
+                  captureId: reset.id,
                   domain: urlItem.domain,
                 });
                 continue;
               }
             }
 
+            // 5. Fresh Capture
             const created = repository.enqueueCapture({
               kind: 'capture',
               telegramChatId: message.chat.id,
@@ -239,11 +310,32 @@ export function createBookmarkCapability(
         });
 
         const total = decisions.length;
+        const cardTelegram = ctx.finalCardTelegram ?? ctx.telegram;
+        let hasNewQueuedWork = false;
+
         for (let i = 0; i < decisions.length; i++) {
           const decision = decisions[i]!;
           const index = i + 1;
 
+          if (decision.kind === 'replayed') {
+            if (decision.needsStatusReply) {
+              const replyText = formatCaptureStageText('queued', {
+                index,
+                total,
+                domain: decision.domain,
+              });
+              const handle = await ctx.statusReplies.openStatusReply(
+                message.chat.id,
+                message.message_id,
+                replyText,
+              );
+              repository.setCaptureStatusMessageId(decision.captureId, handle.messageId, clock.now());
+            }
+            continue;
+          }
+
           if (decision.kind === 'enqueued') {
+            hasNewQueuedWork = true;
             const replyText = formatCaptureStageText('queued', {
               index,
               total,
@@ -264,11 +356,9 @@ export function createBookmarkCapability(
             if (saved) {
               const card = formatBookmarkCardHtml(saved, {
                 dashboardBaseUrl: deps.dashboardBaseUrl,
-                headerPrefix: decision.noteAdded
-                  ? 'Already saved · added your note'
-                  : 'Already saved',
+                headerPrefix: formatAlreadySavedHeader(saved.createdAt, decision.noteAdded),
               });
-              await ctx.telegram.sendMessage({
+              await cardTelegram.sendMessage({
                 chat_id: message.chat.id,
                 text: card.html,
                 parse_mode: 'HTML',
@@ -281,9 +371,12 @@ export function createBookmarkCapability(
               });
             }
           } else if (decision.kind === 'already_queued') {
-            await ctx.telegram.sendMessage({
+            const queuedText = decision.noteAdded
+              ? `Already queued · added your note (${decision.domain})`
+              : `Already queued (${decision.domain})`;
+            await cardTelegram.sendMessage({
               chat_id: message.chat.id,
-              text: `Already queued (${decision.domain})`,
+              text: queuedText,
               link_preview_options: { is_disabled: true },
               reply_parameters: {
                 message_id: message.message_id,
@@ -293,7 +386,20 @@ export function createBookmarkCapability(
           }
         }
 
-        if (deps.autoStartWorker !== false) {
+        if (intake.overflowCount > 0) {
+          const plural = intake.overflowCount === 1 ? '' : 's';
+          await ctx.telegram.sendMessage({
+            chat_id: message.chat.id,
+            text: `Skipped ${intake.overflowCount} additional URL${plural} (limit: ${MAX_URLS_PER_MESSAGE} unique URLs per message).`,
+            link_preview_options: { is_disabled: true },
+            reply_parameters: {
+              message_id: message.message_id,
+              allow_sending_without_reply: true,
+            },
+          });
+        }
+
+        if (hasNewQueuedWork && deps.autoStartWorker !== false) {
           worker.notify();
         }
       },

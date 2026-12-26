@@ -1,21 +1,31 @@
+import type { CaptureRow } from '../../db/schema.js';
 import type { Clock } from '../../shell/clock.js';
 import type { ShellEventBus } from '../../shell/events.js';
 import { classifyLlmError, type LlmError } from '../../shell/llm.js';
 import type { TelegramStatusReplyFactory } from '../../shell/telegram.js';
-import type { CaptureRow } from '../../db/schema.js';
 import { isCompletenessUpgrade } from './completeness.js';
 import type { ExtractedContent, UrlExtractor } from './extractor.js';
+import {
+  DEFAULT_CAPTURE_RETENTION_DAYS,
+  pruneExpiredCaptures as pruneExpiredCapturesInDb,
+} from './housekeeping.js';
 import {
   DEFAULT_CAPTURE_LEASE_MS,
   type BookmarkDto,
   type BookmarkRepository,
 } from './repository.js';
 import type { BookmarkSummarizer, SummarizeResult } from './summarizer.js';
-import { formatBookmarkCardHtml, formatCaptureStageText } from './telegram-format.js';
+import {
+  formatAlreadySavedHeader,
+  formatBookmarkCardHtml,
+  formatCaptureStageText,
+  formatFailedCaptureCardHtml,
+} from './telegram-format.js';
 
 export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
 export type RandomFn = () => number;
 
+export const DEFAULT_CAPTURE_WORKER_COUNT = 3;
 export const DEFAULT_MAX_TRANSIENT_RETRIES = 3;
 export const DEFAULT_MAX_CORRECTIVE_RETRIES = 1;
 export const DEFAULT_BASE_BACKOFF_MS = 1_000;
@@ -31,10 +41,12 @@ export interface CaptureWorkerOptions {
   readonly statusReplies?: TelegramStatusReplyFactory;
   readonly clock: Clock;
   readonly dashboardBaseUrl?: string;
-  readonly workerId?: string;
+  readonly workerIdPrefix?: string;
+  readonly workerCount?: number;
   readonly leaseDurationMs?: number;
   readonly pollIntervalMs?: number;
   readonly staleLeaseSweepIntervalMs?: number;
+  readonly retentionDays?: number;
   readonly sleep?: SleepFn;
   readonly random?: RandomFn;
   readonly maxTransientRetries?: number;
@@ -45,8 +57,11 @@ export interface CaptureWorkerOptions {
 }
 
 export interface CaptureWorker {
-  runOnce(): Promise<boolean>;
+  runOnce(slotWorkerId?: string): Promise<boolean>;
   drain(): Promise<number>;
+  recoverOnStartup(): number;
+  sweepStaleLeases(): number;
+  pruneExpiredCaptures(): number;
   notify(): void;
   start(): void;
   stop(): Promise<void>;
@@ -108,11 +123,13 @@ function formatActionableLlmError(error: LlmError): string {
 }
 
 export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorker {
-  const workerId = options.workerId ?? 'capture-worker-1';
+  const workerIdPrefix = options.workerIdPrefix ?? 'capture-worker';
+  const workerCount = Math.max(1, options.workerCount ?? DEFAULT_CAPTURE_WORKER_COUNT);
   const leaseDurationMs = options.leaseDurationMs ?? DEFAULT_CAPTURE_LEASE_MS;
   const pollIntervalMs = options.pollIntervalMs ?? 500;
   const staleLeaseSweepIntervalMs =
     options.staleLeaseSweepIntervalMs ?? DEFAULT_STALE_LEASE_SWEEP_INTERVAL_MS;
+  const retentionDays = options.retentionDays ?? DEFAULT_CAPTURE_RETENTION_DAYS;
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
   const maxTransientRetries = options.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES;
@@ -122,10 +139,10 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
   const maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
 
   let running = false;
-  let timer: ReturnType<typeof setInterval> | null = null;
-  let staleLeaseTimer: ReturnType<typeof setInterval> | null = null;
-  let activeCycle: Promise<void> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let staleSweepTimer: ReturnType<typeof setInterval> | null = null;
   let stopController: AbortController | null = null;
+  const activeSlotPromises = new Map<number, Promise<void>>();
 
   async function updateStatusBubble(
     chatId: number | null,
@@ -161,22 +178,27 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     statusMessageId: number | null,
     captureId: number,
     domain: string | undefined,
+    errorCode: string,
     actionableDetail: string,
   ): Promise<void> {
     if (!options.statusReplies || chatId === null || statusMessageId === null) return;
     const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
-    await handle.finish(formatCaptureStageText('failed', { domain, detail: actionableDetail }), {
+    const card = formatFailedCaptureCardHtml({
+      captureId,
+      domain,
+      errorCode,
+      errorMessage: actionableDetail,
+    });
+    await handle.finish(card.html, {
+      parse_mode: 'HTML',
       link_preview_options: { is_disabled: true },
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: 'Retry LLM', callback_data: `bm:rt:${captureId}` }],
-        ],
-      },
+      reply_markup: card.replyMarkup,
     });
   }
 
   async function summarizeWithRetries(
     captureId: number,
+    slotWorkerId: string,
     extracted: ExtractedContent,
     existingTags: readonly string[],
     signal?: AbortSignal,
@@ -223,7 +245,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
           const nowMs = options.clock.now();
           options.repository.renewCaptureLease(
             captureId,
-            workerId,
+            slotWorkerId,
             nowMs + delayMs + leaseDurationMs,
             nowMs,
           );
@@ -236,9 +258,27 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     }
   }
 
-  async function runReextract(claimed: CaptureRow, domain: string | undefined): Promise<boolean> {
-    if (claimed.targetBookmarkId === null) {
-      options.repository.markCaptureDismissed(claimed.id, options.clock.now());
+  async function finishStatusBubbleWithText(
+    chatId: number | null,
+    statusMessageId: number | null,
+    text: string,
+  ): Promise<void> {
+    if (!options.statusReplies || chatId === null || statusMessageId === null) return;
+    const handle = options.statusReplies.attachStatusReply(chatId, statusMessageId);
+    await handle.finish(text);
+  }
+
+  async function runReextract(
+    claimed: CaptureRow,
+    slotWorkerId: string,
+    domain: string | undefined,
+  ): Promise<boolean> {
+    async function emitDismissed(): Promise<boolean> {
+      await finishStatusBubbleWithText(
+        claimed.telegramChatId,
+        claimed.telegramStatusMessageId,
+        'Re-extract dismissed: Bookmark was deleted.',
+      );
       options.eventBus.emit('bookmark:capture_updated', {
         captureId: claimed.id,
         status: 'dismissed',
@@ -247,15 +287,15 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       return true;
     }
 
+    if (claimed.targetBookmarkId === null) {
+      options.repository.markCaptureDismissed(claimed.id, options.clock.now());
+      return emitDismissed();
+    }
+
     const targetBefore = options.repository.getBookmarkById(claimed.targetBookmarkId);
     if (!targetBefore) {
       options.repository.markCaptureDismissed(claimed.id, options.clock.now());
-      options.eventBus.emit('bookmark:capture_updated', {
-        captureId: claimed.id,
-        status: 'dismissed',
-        canonicalUrl: claimed.canonicalUrl,
-      });
-      return true;
+      return emitDismissed();
     }
 
     let extracted: ExtractedContent;
@@ -284,12 +324,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       const targetAfterExtract = options.repository.getBookmarkById(claimed.targetBookmarkId);
       if (!targetAfterExtract) {
         options.repository.markCaptureDismissed(claimed.id, options.clock.now());
-        options.eventBus.emit('bookmark:capture_updated', {
-          captureId: claimed.id,
-          status: 'dismissed',
-          canonicalUrl: claimed.canonicalUrl,
-        });
-        return true;
+        return emitDismissed();
       }
 
       // Strict non-downgrading check: skip LLM completely when completeness did not improve
@@ -300,18 +335,13 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
           options.clock.now(),
         );
         if (unchanged.kind === 'dismissed') {
-          options.eventBus.emit('bookmark:capture_updated', {
-            captureId: claimed.id,
-            status: 'dismissed',
-            canonicalUrl: claimed.canonicalUrl,
-          });
-          return true;
+          return emitDismissed();
         }
         await finishStatusBubbleWithBookmark(
           claimed.telegramChatId,
           claimed.telegramStatusMessageId,
           unchanged.bookmark,
-          'Re-extract unchanged',
+          'Re-extract · no improvement',
         );
         options.eventBus.emit('bookmark:capture_updated', {
           captureId: claimed.id,
@@ -348,6 +378,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       const existingTags = options.repository.listActiveTagNames(300);
       const summaryResult = await summarizeWithRetries(
         claimed.id,
+        slotWorkerId,
         extracted,
         existingTags,
         stopController?.signal,
@@ -369,19 +400,14 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       });
 
       if (result.kind === 'dismissed') {
-        options.eventBus.emit('bookmark:capture_updated', {
-          captureId: claimed.id,
-          status: 'dismissed',
-          canonicalUrl: claimed.canonicalUrl,
-        });
-        return true;
+        return emitDismissed();
       }
 
       await finishStatusBubbleWithBookmark(
         claimed.telegramChatId,
         claimed.telegramStatusMessageId,
         result.bookmark,
-        result.kind === 'upgraded' ? 'Re-extracted & upgraded' : 'Re-extract unchanged',
+        result.kind === 'upgraded' ? 'Re-extracted & upgraded' : 'Re-extract · no improvement',
       );
 
       options.eventBus.emit('bookmark:capture_updated', {
@@ -416,6 +442,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         claimed.telegramStatusMessageId,
         claimed.id,
         domain,
+        llmError.code,
         actionableDetail,
       );
 
@@ -430,9 +457,9 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     }
   }
 
-  async function runOnce(): Promise<boolean> {
+  async function runOnce(slotWorkerId = `${workerIdPrefix}-1`): Promise<boolean> {
     const claimed = options.repository.claimNextCapture(
-      workerId,
+      slotWorkerId,
       options.clock.now(),
       leaseDurationMs,
     );
@@ -447,7 +474,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
     })();
 
     if (claimed.kind === 'reextract') {
-      return runReextract(claimed, domain);
+      return runReextract(claimed, slotWorkerId, domain);
     }
 
     let extracted: ExtractedContent;
@@ -477,19 +504,20 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       if (effectiveCanonical !== claimed.canonicalUrl) {
         const existing = options.repository.findBookmarkByCanonicalUrl(effectiveCanonical);
         if (existing) {
+          const hadNote = existing.userNote;
           const updated = options.repository.completeCaptureWithExistingBookmark({
             captureId: claimed.id,
             existingBookmarkId: existing.id,
             additionalUserNote: claimed.userNote,
             nowMs: options.clock.now(),
           });
+          const noteAdded = updated.userNote !== hadNote;
 
-          const noteAdded = updated.userNote !== existing.userNote;
           await finishStatusBubbleWithBookmark(
             claimed.telegramChatId,
             claimed.telegramStatusMessageId,
             updated,
-            noteAdded ? 'Already saved · added your note' : 'Already saved',
+            formatAlreadySavedHeader(updated.createdAt, noteAdded),
           );
 
           options.eventBus.emit('bookmark:capture_updated', {
@@ -526,6 +554,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       const existingTags = options.repository.listActiveTagNames(300);
       const summaryResult = await summarizeWithRetries(
         claimed.id,
+        slotWorkerId,
         extracted,
         existingTags,
         stopController?.signal,
@@ -588,6 +617,7 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
         claimed.telegramStatusMessageId,
         claimed.id,
         domain,
+        llmError.code,
         actionableDetail,
       );
 
@@ -604,29 +634,62 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
 
   async function drain(): Promise<number> {
     let processed = 0;
-    while (await runOnce()) {
-      processed += 1;
-    }
+    const slots = Array.from({ length: workerCount }, (_, index) => {
+      const slotId = `${workerIdPrefix}-${index + 1}`;
+      return (async () => {
+        while (await runOnce(slotId)) {
+          processed += 1;
+        }
+      })();
+    });
+    await Promise.all(slots);
     return processed;
   }
 
   function triggerBackgroundPump(): void {
-    if (!running || activeCycle) return;
-    activeCycle = (async () => {
-      try {
-        while (running) {
-          const didWork = await runOnce();
-          if (!didWork) break;
+    if (!running) return;
+    for (let slot = 1; slot <= workerCount; slot++) {
+      if (activeSlotPromises.has(slot)) continue;
+      const slotId = `${workerIdPrefix}-${slot}`;
+      const p = (async () => {
+        try {
+          while (running) {
+            const didWork = await runOnce(slotId);
+            if (!didWork) break;
+          }
+        } finally {
+          activeSlotPromises.delete(slot);
         }
-      } finally {
-        activeCycle = null;
-      }
-    })();
+      })();
+      activeSlotPromises.set(slot, p);
+    }
+  }
+
+  function recoverOnStartup(): number {
+    return options.repository.recoverInterruptedCaptures(options.clock.now());
+  }
+
+  function sweepStaleLeases(): number {
+    const recovered = options.repository.recoverStaleLeases(options.clock.now());
+    if (recovered > 0 && running) {
+      triggerBackgroundPump();
+    }
+    return recovered;
+  }
+
+  function pruneExpiredCaptures(): number {
+    return pruneExpiredCapturesInDb(options.repository.db, {
+      nowMs: options.clock.now(),
+      retentionDays,
+    }).deletedCount;
   }
 
   return {
     runOnce,
     drain,
+    recoverOnStartup,
+    sweepStaleLeases,
+    pruneExpiredCaptures,
     notify() {
       triggerBackgroundPump();
     },
@@ -634,33 +697,29 @@ export function createCaptureWorker(options: CaptureWorkerOptions): CaptureWorke
       if (running) return;
       running = true;
       stopController = new AbortController();
-      // Startup crash recovery: reset interrupted extracting/summarizing -> queued preserving checkpoint & status message ID (ADR-0007)
-      options.repository.recoverInterruptedCaptures(options.clock.now());
+      recoverOnStartup();
       triggerBackgroundPump();
-      timer = setInterval(() => {
+      pollTimer = setInterval(() => {
         triggerBackgroundPump();
       }, pollIntervalMs);
       if (staleLeaseSweepIntervalMs > 0) {
-        staleLeaseTimer = setInterval(() => {
-          const recovered = options.repository.recoverStaleLeases(options.clock.now());
-          if (recovered > 0) {
-            triggerBackgroundPump();
-          }
+        staleSweepTimer = setInterval(() => {
+          sweepStaleLeases();
         }, staleLeaseSweepIntervalMs);
       }
     },
     async stop() {
       running = false;
       stopController?.abort();
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
       }
-      if (staleLeaseTimer) {
-        clearInterval(staleLeaseTimer);
-        staleLeaseTimer = null;
+      if (staleSweepTimer) {
+        clearInterval(staleSweepTimer);
+        staleSweepTimer = null;
       }
-      await activeCycle;
+      await Promise.all([...activeSlotPromises.values()]);
       stopController = null;
     },
   };

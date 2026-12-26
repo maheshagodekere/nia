@@ -884,9 +884,9 @@ describe('Stage 1 Platform Adapters & Waterfall (via Composition-Root Harness)',
       await harness.drainCaptures();
 
       // Playwright called ONLY for /spa-app and /cf-blocked (never for /normal-article or /missing-404)
-      expect(browserUrls).toEqual([
-        'https://docs.example.com/spa-app',
+      expect([...browserUrls].sort()).toEqual([
         'https://docs.example.com/cf-blocked',
+        'https://docs.example.com/spa-app',
       ]);
 
       const res = await harness.request('/api/bookmarks');

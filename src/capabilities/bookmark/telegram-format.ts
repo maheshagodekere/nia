@@ -23,6 +23,22 @@ export interface ExtractedTelegramIntake {
 }
 
 const PLAIN_URL_REGEX = /https?:\/\/[^\s<>()]+/gi;
+const BARE_TAG_REGEX = /^#([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$/;
+
+const SHORT_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
 
 function stripTrailingPunctuation(url: string): string {
   return url.replace(/[.,!?;:'"]+$/g, '');
@@ -47,9 +63,37 @@ function tryCanonicalizeHttpUrl(raw: string): ExtractedMessageUrl | null {
   }
 }
 
+export function isValidHttpsDashboardUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function buildDashboardBookmarkUrl(
+  dashboardBaseUrl: string | undefined,
+  bookmarkId?: number,
+): string | null {
+  if (!isValidHttpsDashboardUrl(dashboardBaseUrl)) return null;
+  const base = dashboardBaseUrl.replace(/\/+$/, '');
+  return bookmarkId !== undefined ? `${base}/bookmarks/${bookmarkId}` : `${base}/bookmarks`;
+}
+
+export function parseBareTagShortcut(text: string | undefined): string | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  const match = BARE_TAG_REGEX.exec(trimmed);
+  if (!match || !match[1]) return null;
+  return match[1].toLowerCase();
+}
+
 export function extractUrlsAndNoteFromMessage(message: TelegramMessage): ExtractedTelegramIntake {
-  const sourceText = message.text ?? message.caption ?? '';
-  const entities = message.text ? (message.entities ?? []) : (message.caption_entities ?? []);
+  const hasText = message.text !== undefined;
+  const sourceText = hasText ? message.text : (message.caption ?? '');
+  const entities = hasText ? (message.entities ?? []) : (message.caption_entities ?? []);
 
   const candidates: ExtractedMessageUrl[] = [];
   const seenCanonical = new Set<string>();
@@ -63,16 +107,20 @@ export function extractUrlsAndNoteFromMessage(message: TelegramMessage): Extract
     candidates.push(parsed);
   };
 
+  // Collect text-based candidates (entities + plain URL fallback) with UTF-16 offset for appearance order
+  const textCandidates: Array<{ offset: number; raw: string; sourceOrder: number }> = [];
+  let sourceOrder = 0;
+
   // 1. UTF-16 Telegram entities (url & text_link)
   for (const entity of entities) {
     if (entity.type === 'url') {
       const slice = sourceText.slice(entity.offset, entity.offset + entity.length);
       if (tryCanonicalizeHttpUrl(slice)) {
         urlSpans.push({ start: entity.offset, end: entity.offset + entity.length });
-        pushCandidate(slice);
+        textCandidates.push({ offset: entity.offset, raw: slice, sourceOrder: sourceOrder++ });
       }
     } else if (entity.type === 'text_link' && entity.url) {
-      pushCandidate(entity.url);
+      textCandidates.push({ offset: entity.offset, raw: entity.url, sourceOrder: sourceOrder++ });
     }
   }
 
@@ -83,8 +131,13 @@ export function extractUrlsAndNoteFromMessage(message: TelegramMessage): Extract
     const cleaned = stripTrailingPunctuation(raw);
     if (tryCanonicalizeHttpUrl(cleaned)) {
       urlSpans.push({ start: index, end: index + cleaned.length });
-      pushCandidate(cleaned);
+      textCandidates.push({ offset: index, raw: cleaned, sourceOrder: sourceOrder++ });
     }
+  }
+
+  textCandidates.sort((a, b) => a.offset - b.offset || a.sourceOrder - b.sourceOrder);
+  for (const item of textCandidates) {
+    pushCandidate(item.raw);
   }
 
   // 3. Inline keyboard URL buttons
@@ -147,9 +200,29 @@ export function escapeHtml(input: string): string {
     .replace(/"/g, '&quot;');
 }
 
+export function formatShortUtcDate(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  const month = SHORT_MONTHS[date.getUTCMonth()] ?? 'Jan';
+  const day = date.getUTCDate();
+  const year = date.getUTCFullYear();
+  return `${month} ${day}, ${year}`;
+}
+
+export function formatAlreadySavedHeader(createdAtMs: number, noteAdded = false): string {
+  if (noteAdded) {
+    return 'Already saved · added your note';
+  }
+  return `Already saved · ${formatShortUtcDate(createdAtMs)}`;
+}
+
 export function formatCaptureStageText(
   stage: 'queued' | 'extracting' | 'summarizing' | 'failed',
-  options?: { readonly index?: number; readonly total?: number; readonly domain?: string; readonly detail?: string },
+  options?: {
+    readonly index?: number;
+    readonly total?: number;
+    readonly domain?: string;
+    readonly detail?: string;
+  },
 ): string {
   const labels: Record<typeof stage, string> = {
     queued: 'Queued',
@@ -175,67 +248,159 @@ export interface FormattedBookmarkCard {
   readonly replyMarkup?: TelegramInlineKeyboardMarkup;
 }
 
+function truncateToEscapedLimit(raw: string, maxEscapedChars: number): string {
+  if (maxEscapedChars <= 0) return '';
+  if (escapeHtml(raw).length <= maxEscapedChars) {
+    return escapeHtml(raw);
+  }
+  // Binary search max prefix length whose escaped text + '…' fits within maxEscapedChars
+  let lo = 0;
+  let hi = raw.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${escapeHtml(raw.slice(0, mid).trimEnd())}…`;
+    if (candidate.length <= maxEscapedChars) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${escapeHtml(raw.slice(0, lo).trimEnd())}…` : '…';
+}
+
 export function formatBookmarkCardHtml(
   bookmark: BookmarkDto,
-  options?: { readonly dashboardBaseUrl?: string; readonly headerPrefix?: string },
+  options?: {
+    readonly dashboardBaseUrl?: string;
+    readonly headerPrefix?: string;
+    readonly extraButtonRows?: readonly (readonly TelegramInlineKeyboardButton[])[];
+  },
 ): FormattedBookmarkCard {
-  const sections: string[] = [];
+  const headerSection = options?.headerPrefix
+    ? `<i>${escapeHtml(options.headerPrefix)}</i>`
+    : null;
 
-  if (options?.headerPrefix) {
-    sections.push(`<i>${escapeHtml(options.headerPrefix)}</i>`);
-  }
+  const escapedHref = escapeHtml(bookmark.canonicalUrl);
+  const titleSection = `<b><a href="${escapedHref}">${truncateToEscapedLimit(bookmark.title, 300)}</a></b>`;
 
-  sections.push(
-    `<b><a href="${escapeHtml(bookmark.canonicalUrl)}">${escapeHtml(bookmark.title)}</a></b>`,
-  );
-
+  let badgeSection: string | null = null;
   if (bookmark.completeness !== 'full') {
     const badge = bookmark.completeness === 'partial' ? 'Partial' : 'Metadata-Only';
     const reasonText = bookmark.completenessReason
       ? COMPLETENESS_REASON_LABELS[bookmark.completenessReason]
       : null;
-    sections.push(
-      reasonText
-        ? `⚠️ <b>${badge}</b> · ${escapeHtml(reasonText)}`
-        : `⚠️ <b>${badge}</b>`,
-    );
+    badgeSection = reasonText
+      ? `⚠️ <b>${badge}</b> · ${escapeHtml(reasonText)}`
+      : `⚠️ <b>${badge}</b>`;
   }
 
-  if (bookmark.summary.trim()) {
-    sections.push(escapeHtml(bookmark.summary.trim()));
+  const tagSection =
+    bookmark.tags.length > 0
+      ? bookmark.tags.map((t) => `#${escapeHtml(t.name)}`).join(' ')
+      : null;
+
+  const fixedSections = [headerSection, titleSection, badgeSection, tagSection].filter(
+    (s): s is string => s !== null,
+  );
+
+  const rawSummary = bookmark.summary.trim();
+  const rawNote = bookmark.userNote?.trim() ?? '';
+
+  // Compute remaining HTML character budget for summary and note so tags are never broken
+  const extraSeparators =
+    (rawSummary ? 2 : 0) + (rawNote ? 2 : 0);
+  const fixedLength =
+    fixedSections.join('\n\n').length + extraSeparators;
+  const noteWrapperOverhead = rawNote ? '<blockquote>📝 </blockquote>'.length : 0;
+  const remainingBudget = Math.max(
+    0,
+    MAX_TELEGRAM_CARD_CHARS - fixedLength - noteWrapperOverhead,
+  );
+
+  let summaryEscaped = rawSummary ? escapeHtml(rawSummary) : '';
+  let noteEscaped = rawNote ? escapeHtml(rawNote) : '';
+
+  if (summaryEscaped.length + noteEscaped.length > remainingBudget) {
+    if (rawNote && rawSummary) {
+      const noteCap = Math.min(noteEscaped.length, Math.max(200, Math.floor(remainingBudget * 0.35)));
+      const summaryCap = Math.max(0, remainingBudget - noteCap);
+      summaryEscaped = truncateToEscapedLimit(rawSummary, summaryCap);
+      noteEscaped = truncateToEscapedLimit(rawNote, Math.max(0, remainingBudget - summaryEscaped.length));
+    } else if (rawSummary) {
+      summaryEscaped = truncateToEscapedLimit(rawSummary, remainingBudget);
+    } else if (rawNote) {
+      noteEscaped = truncateToEscapedLimit(rawNote, remainingBudget);
+    }
   }
 
-  if (bookmark.userNote?.trim()) {
-    sections.push(`<blockquote>📝 ${escapeHtml(bookmark.userNote.trim())}</blockquote>`);
-  }
+  const sections: string[] = [];
+  if (headerSection) sections.push(headerSection);
+  sections.push(titleSection);
+  if (badgeSection) sections.push(badgeSection);
+  if (summaryEscaped) sections.push(summaryEscaped);
+  if (noteEscaped) sections.push(`<blockquote>📝 ${noteEscaped}</blockquote>`);
+  if (tagSection) sections.push(tagSection);
 
-  if (bookmark.tags.length > 0) {
-    const tagLine = bookmark.tags.map((t) => `#${escapeHtml(t.name)}`).join(' ');
-    sections.push(tagLine);
-  }
+  const html = sections.join('\n\n');
 
-  let html = sections.join('\n\n');
-  if (html.length > MAX_TELEGRAM_CARD_CHARS) {
-    html = `${html.slice(0, MAX_TELEGRAM_CARD_CHARS - 1)}…`;
-  }
-
-  const buttons: TelegramInlineKeyboardButton[] = [];
-  if (options?.dashboardBaseUrl && options.dashboardBaseUrl.startsWith('https://')) {
-    const base = options.dashboardBaseUrl.replace(/\/+$/, '');
-    buttons.push({
+  const actionButtons: TelegramInlineKeyboardButton[] = [];
+  const dashboardUrl = buildDashboardBookmarkUrl(options?.dashboardBaseUrl, bookmark.id);
+  if (dashboardUrl) {
+    actionButtons.push({
       text: 'Open in Dashboard',
-      url: `${base}/bookmarks/${bookmark.id}`,
+      url: dashboardUrl,
     });
   }
   if (bookmark.completeness !== 'full') {
-    buttons.push({
+    actionButtons.push({
       text: 'Re-extract',
       callback_data: `bm:re:${bookmark.id}`,
     });
   }
 
+  const rows: (readonly TelegramInlineKeyboardButton[])[] = [];
+  if (actionButtons.length > 0) {
+    rows.push(actionButtons);
+  }
+  if (options?.extraButtonRows) {
+    rows.push(...options.extraButtonRows);
+  }
+
   return {
     html,
-    replyMarkup: buttons.length > 0 ? { inline_keyboard: [buttons] } : undefined,
+    replyMarkup: rows.length > 0 ? { inline_keyboard: rows } : undefined,
+  };
+}
+
+const ERROR_CODE_GUIDANCE: Record<string, string> = {
+  llm_rate_limited: 'LLM rate limit reached. Tap Retry LLM in a moment.',
+  llm_auth_error: 'LLM authentication failed. Check GEMINI_API_KEY, then tap Retry LLM.',
+  llm_invalid_output: 'LLM returned invalid structured output. Tap Retry LLM to try again.',
+  llm_unavailable: 'LLM summarization temporarily unavailable. Tap Retry LLM to resume without re-scraping.',
+};
+
+export function formatFailedCaptureCardHtml(options: {
+  readonly captureId: number;
+  readonly domain?: string;
+  readonly errorCode?: string | null;
+  readonly errorMessage?: string | null;
+}): FormattedBookmarkCard {
+  const header = options.domain
+    ? `❌ <b>Failed</b> (${escapeHtml(options.domain)})`
+    : '❌ <b>Failed</b>';
+  const guidance =
+    (options.errorCode && ERROR_CODE_GUIDANCE[options.errorCode]) ||
+    'LLM summarization failed. Extracted content is saved — tap Retry LLM to resume.';
+  const detail = options.errorMessage?.trim()
+    ? `\n<i>${truncateToEscapedLimit(options.errorMessage.trim(), 240)}</i>`
+    : '';
+
+  return {
+    html: `${header}\n${escapeHtml(guidance)}${detail}`,
+    replyMarkup: {
+      inline_keyboard: [
+        [{ text: 'Retry LLM', callback_data: `bm:rt:${options.captureId}` }],
+      ],
+    },
   };
 }

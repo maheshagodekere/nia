@@ -107,6 +107,14 @@ export interface EnqueueReextractOptions {
   readonly nowMs: number;
 }
 
+export interface RequeueFailedCaptureOptions {
+  readonly additionalUserNote?: string | null;
+  readonly telegramChatId?: number | null;
+  readonly telegramMessageId?: number | null;
+  readonly telegramStatusMessageId?: number | null;
+  readonly nowMs: number;
+}
+
 export interface CompleteReextractWithBookmarkInput {
   readonly captureId: number;
   readonly targetBookmarkId: number;
@@ -126,7 +134,6 @@ export type CompleteReextractResult =
   | { readonly kind: 'upgraded'; readonly bookmark: BookmarkDto }
   | { readonly kind: 'unchanged'; readonly bookmark: BookmarkDto }
   | { readonly kind: 'dismissed' };
-
 export interface BookmarkRepository {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
@@ -178,6 +185,13 @@ export interface BookmarkRepository {
   listActiveTagNames(limit?: number): string[];
   listBookmarks(options?: ListBookmarksQueryOptions): ListBookmarksResult;
   getCounts(): { readonly bookmarkCount: number; readonly queuedCaptures: number; readonly failedCaptures: number };
+  findCaptureByReplayKey(chatId: number, messageId: number, canonicalUrl: string): CaptureRow | null;
+  mergeActiveCaptureUserNote(
+    captureId: number,
+    additionalUserNote: string | null,
+    nowMs: number,
+  ): { capture: CaptureRow | null; added: boolean };
+  requeueFailedCapture(captureId: number, options: RequeueFailedCaptureOptions): CaptureRow | null;
 }
 
 function mergeDistinctUserNote(
@@ -251,6 +265,80 @@ export function createBookmarkRepository(
     const row = db.select().from(bookmarks).where(eq(bookmarks.id, id)).get();
     if (!row) return null;
     return attachTags([row])[0] ?? null;
+  }
+
+  function requeueFailedCaptureInternal(
+    captureId: number,
+    options: RequeueFailedCaptureOptions,
+  ): CaptureRow | null {
+    return runInImmediateTransaction(() => {
+      const existing = db
+        .select()
+        .from(captures)
+        .where(and(eq(captures.id, captureId), eq(captures.status, 'failed')))
+        .get();
+      if (!existing) return null;
+
+      // Guard against partial unique index collision if another active capture already exists for this URL
+      const activeConflict = db
+        .select({ id: captures.id })
+        .from(captures)
+        .where(
+          and(
+            eq(captures.canonicalUrl, existing.canonicalUrl),
+            inArray(captures.status, ['queued', 'extracting', 'summarizing']),
+          ),
+        )
+        .get();
+      if (activeConflict) return null;
+
+      const { merged, added } = mergeDistinctUserNote(
+        existing.userNote,
+        options.additionalUserNote ?? null,
+      );
+
+      let updatedPayloadJson = existing.extractedPayloadJson;
+      if (added && updatedPayloadJson) {
+        try {
+          const parsed = JSON.parse(updatedPayloadJson) as Record<string, unknown>;
+          parsed.userNote = merged;
+          updatedPayloadJson = JSON.stringify(parsed);
+        } catch {
+          // Preserve raw checkpoint if unparseable
+        }
+      }
+
+      const updated = db
+        .update(captures)
+        .set({
+          status: 'queued',
+          userNote: merged,
+          extractedPayloadJson: updatedPayloadJson,
+          telegramChatId:
+            options.telegramChatId !== undefined
+              ? options.telegramChatId
+              : existing.telegramChatId,
+          telegramMessageId:
+            options.telegramMessageId !== undefined
+              ? options.telegramMessageId
+              : existing.telegramMessageId,
+          telegramStatusMessageId:
+            options.telegramStatusMessageId !== undefined
+              ? options.telegramStatusMessageId
+              : existing.telegramStatusMessageId,
+          workerId: null,
+          leaseExpiresAt: null,
+          nextRetryAt: null,
+          errorCode: null,
+          errorMessage: null,
+          updatedAt: options.nowMs,
+        })
+        .where(eq(captures.id, captureId))
+        .returning()
+        .get();
+
+      return updated ?? null;
+    });
   }
 
   return {
@@ -505,62 +593,9 @@ export function createBookmarkRepository(
       nowMs: number,
       additionalUserNote?: string | null,
     ): CaptureRow | null {
-      return runInImmediateTransaction(() => {
-        const existing = db
-          .select()
-          .from(captures)
-          .where(and(eq(captures.id, captureId), eq(captures.status, 'failed')))
-          .get();
-
-        if (!existing) return null;
-
-        // Guard against partial unique index collision if another active capture already exists for this URL
-        const activeConflict = db
-          .select({ id: captures.id })
-          .from(captures)
-          .where(
-            and(
-              eq(captures.canonicalUrl, existing.canonicalUrl),
-              inArray(captures.status, ['queued', 'extracting', 'summarizing']),
-            ),
-          )
-          .get();
-        if (activeConflict) return null;
-
-        const { merged, added } = mergeDistinctUserNote(
-          existing.userNote,
-          additionalUserNote ?? null,
-        );
-
-        let updatedPayloadJson = existing.extractedPayloadJson;
-        if (added && updatedPayloadJson) {
-          try {
-            const parsed = JSON.parse(updatedPayloadJson) as Record<string, unknown>;
-            parsed.userNote = merged;
-            updatedPayloadJson = JSON.stringify(parsed);
-          } catch {
-            // Preserve raw checkpoint if unparseable
-          }
-        }
-
-        const updated = db
-          .update(captures)
-          .set({
-            status: 'queued',
-            userNote: merged,
-            extractedPayloadJson: updatedPayloadJson,
-            workerId: null,
-            leaseExpiresAt: null,
-            nextRetryAt: null,
-            errorCode: null,
-            errorMessage: null,
-            updatedAt: nowMs,
-          })
-          .where(eq(captures.id, captureId))
-          .returning()
-          .get();
-
-        return updated ?? null;
+      return requeueFailedCaptureInternal(captureId, {
+        nowMs,
+        additionalUserNote,
       });
     },
 
@@ -1001,6 +1036,55 @@ export function createBookmarkRepository(
         queuedCaptures: Number(queuedRow?.count ?? 0),
         failedCaptures: Number(failedRow?.count ?? 0),
       };
+    },
+
+    findCaptureByReplayKey(
+      chatId: number,
+      messageId: number,
+      canonicalUrl: string,
+    ): CaptureRow | null {
+      return (
+        db
+          .select()
+          .from(captures)
+          .where(
+            and(
+              eq(captures.telegramChatId, chatId),
+              eq(captures.telegramMessageId, messageId),
+              eq(captures.canonicalUrl, canonicalUrl),
+            ),
+          )
+          .get() ?? null
+      );
+    },
+
+    mergeActiveCaptureUserNote(
+      captureId: number,
+      additionalUserNote: string | null,
+      nowMs: number,
+    ): { capture: CaptureRow | null; added: boolean } {
+      return runInImmediateTransaction(() => {
+        const existing = db.select().from(captures).where(eq(captures.id, captureId)).get();
+        if (!existing) return { capture: null, added: false };
+        const { merged, added } = mergeDistinctUserNote(existing.userNote, additionalUserNote);
+        if (!added) {
+          return { capture: existing, added: false };
+        }
+        const updated = db
+          .update(captures)
+          .set({ userNote: merged, updatedAt: nowMs })
+          .where(eq(captures.id, captureId))
+          .returning()
+          .get();
+        return { capture: updated ?? existing, added: true };
+      });
+    },
+
+    requeueFailedCapture(
+      captureId: number,
+      options: RequeueFailedCaptureOptions,
+    ): CaptureRow | null {
+      return requeueFailedCaptureInternal(captureId, options);
     },
   };
 }
