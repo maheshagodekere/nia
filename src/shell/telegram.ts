@@ -4,6 +4,7 @@ import type { NiaDatabase } from '../db/index.js';
 import { shellState } from '../db/schema.js';
 import type { Capability, CapabilityCommand } from './capability.js';
 import { systemClock, type Clock } from './clock.js';
+import { createSecretRedactor, type SecretRedactor } from './logger.js';
 
 export const TELEGRAM_LAST_UPDATE_ID_KEY = 'telegram.last_update_id';
 
@@ -216,9 +217,11 @@ export function createTelegramStatusReplyFactory(
 
 export class HttpTelegramApiClient implements TelegramApiClient {
   private readonly baseUrl: string;
+  private readonly redactor: SecretRedactor;
 
   constructor(botToken: string, apiOrigin = 'https://api.telegram.org') {
     this.baseUrl = `${apiOrigin.replace(/\/+$/, '')}/bot${botToken}`;
+    this.redactor = createSecretRedactor([botToken]);
   }
 
   private async call<T>(
@@ -226,16 +229,30 @@ export class HttpTelegramApiClient implements TelegramApiClient {
     payload: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const res = await fetch(`${this.baseUrl}/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw error;
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      throw new Error(this.redactor.redactString(rawMessage));
+    }
     const body = (await res.json()) as { ok: boolean; result?: T; description?: string };
     if (!res.ok || !body.ok) {
       throw new Error(
-        `Telegram API ${method} failed (${res.status}): ${body.description ?? 'unknown error'}`,
+        this.redactor.redactString(
+          `Telegram API ${method} failed (${res.status}): ${body.description ?? 'unknown error'}`,
+        ),
       );
     }
     return body.result as T;
@@ -527,10 +544,26 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
 
     let processed = 0;
     for (const update of updates) {
+      if (signal?.aborted) break;
       await dispatchUpdate(update);
       processed += 1;
     }
     return processed;
+  }
+
+  function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   return {
@@ -557,7 +590,7 @@ export function createTelegramPoller(options: TelegramPollerOptions): TelegramPo
             await pollOnce(signal);
           } catch {
             if (signal.aborted || !running) break;
-            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            await waitAbortable(1_000, signal);
           }
         }
       })();

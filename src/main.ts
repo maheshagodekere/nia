@@ -3,8 +3,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { openDatabase, runMigrations } from './db/index.js';
+import { assertLoopbackHost } from './shell/auth.js';
 import { loadConfigOrExit } from './shell/config.js';
 import type { LlmClient } from './shell/llm.js';
+import { createShellLogger } from './shell/logger.js';
 import { createAssistantShell } from './shell/runtime.js';
 import { HttpTelegramApiClient } from './shell/telegram.js';
 
@@ -25,6 +27,14 @@ function createUnconfiguredProductionLlmClient(): LlmClient {
 
 async function main(): Promise<void> {
   const config = loadConfigOrExit(process.env);
+  assertLoopbackHost(config.host);
+
+  const logger = createShellLogger({
+    level: config.logLevel,
+    secrets: [config.telegramBotToken, config.geminiApiKey],
+    bindings: { service: 'nia' },
+  });
+
   const dbHandle = openDatabase(config.databasePath);
   runMigrations(dbHandle.db);
 
@@ -40,6 +50,15 @@ async function main(): Promise<void> {
     telegram,
     llm,
     staticDir,
+    logger,
+    auth: {
+      authMode: config.authMode,
+      allowedTailscaleUser: config.allowedTailscaleUser,
+      dashboardBaseUrl: config.dashboardBaseUrl,
+      host: config.host,
+      logger,
+    },
+    closeDatabase: () => dbHandle.close(),
   });
 
   await shell.start();
@@ -50,26 +69,32 @@ async function main(): Promise<void> {
     port: config.port,
   });
 
-  let shuttingDown = false;
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  shell.shutdownCoordinator.setHttpStopHandler(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+      }),
+  );
 
-    server.close();
-    await shell.stop();
-    try {
-      dbHandle.sqlite.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      dbHandle.close();
-    }
-  };
+  shell.shutdownCoordinator.installSignalHandlers({
+    signals: ['SIGTERM', 'SIGINT'],
+    onComplete: () => process.exit(0),
+  });
 
-  process.on('SIGTERM', () => {
-    void shutdown().finally(() => process.exit(0));
-  });
-  process.on('SIGINT', () => {
-    void shutdown().finally(() => process.exit(0));
-  });
+  logger.info(
+    {
+      host: config.host,
+      port: config.port,
+      authMode: config.authMode,
+      llmProvider: config.llmProvider,
+      llmModel: config.llmModel,
+      hasDashboardBaseUrl: Boolean(config.dashboardBaseUrl),
+    },
+    'Nia Assistant Shell started',
+  );
 }
 
 void main();
