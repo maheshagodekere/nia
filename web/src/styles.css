@@ -1,0 +1,24 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #18181b;
+  background-color: #fafafa;
+}
+
+body {
+  margin: 0;
+}
+
+.nia-shell {
+  min-height: 100vh;
+}
+
+.nia-tag-dashboard {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+.nia-empty-state {
+  color: #52525b;
+}
