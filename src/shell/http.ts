@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { Hono, type MiddlewareHandler } from 'hono';
+import { createShellAuthMiddleware, type ShellAuthOptions } from './auth.js';
 import { validateCapabilities, type Capability } from './capability.js';
 import {
   createShellEventBus,
   formatSseEvent,
   type ShellEventBus,
 } from './events.js';
+import type { ShellLogger } from './logger.js';
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 
@@ -22,8 +24,13 @@ export interface ShellHttpOptions {
   readonly sseHeartbeatMs?: number;
   /** Optional interval scheduler injection for deterministic SSE heartbeat tests. */
   readonly scheduleInterval?: IntervalScheduler;
-  /** Optional auth/CSRF middleware extension seam (populated by Ticket #24). */
+  /** First-class Tailscale auth + Host/CSRF hardening configuration (Ticket #24). */
+  readonly auth?: ShellAuthOptions;
+  /** Optional custom auth/CSRF middleware extension seam. */
   readonly authMiddleware?: MiddlewareHandler;
+  readonly logger?: ShellLogger;
+  /** Optional AbortSignal fired when graceful shutdown starts; closes active SSE streams. */
+  readonly shutdownSignal?: AbortSignal;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -42,7 +49,24 @@ export function createShellApp(options: ShellHttpOptions): Hono {
 
   const eventBus = options.eventBus ?? createShellEventBus();
   const sseHeartbeatMs = options.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS;
+  const shutdownSignal = options.shutdownSignal;
   const app = new Hono();
+
+  app.onError((err, c) => {
+    options.logger?.error(
+      { err, method: c.req.method, path: c.req.path },
+      'Unhandled HTTP request error',
+    );
+    return c.json({ error: 'internal_error' }, 500);
+  });
+
+  if (options.auth) {
+    const shellAuthMiddleware = createShellAuthMiddleware({
+      ...options.auth,
+      logger: options.auth.logger ?? options.logger,
+    });
+    app.use('*', shellAuthMiddleware);
+  }
 
   // Minimal unauthenticated loopback liveness check (ADR-0005, ADR-0008)
   app.get('/api/health', (c) => {
@@ -98,6 +122,7 @@ export function createShellApp(options: ShellHttpOptions): Hono {
           unsubscribe();
           stopHeartbeat?.();
           abortSignal.removeEventListener('abort', safeClose);
+          shutdownSignal?.removeEventListener('abort', safeClose);
           try {
             controller.close();
           } catch {
@@ -135,6 +160,13 @@ export function createShellApp(options: ShellHttpOptions): Hono {
 
         cleanup = safeClose;
         abortSignal.addEventListener('abort', safeClose, { once: true });
+        if (shutdownSignal) {
+          if (shutdownSignal.aborted) {
+            safeClose();
+          } else {
+            shutdownSignal.addEventListener('abort', safeClose, { once: true });
+          }
+        }
       },
       cancel() {
         cleanup?.();

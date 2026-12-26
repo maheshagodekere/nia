@@ -22,6 +22,7 @@ export type BookmarkSummaryOutput = z.infer<typeof bookmarkSummaryOutputSchema>;
 export interface SummarizeInput {
   readonly extracted: ExtractedContent;
   readonly existingTags: readonly string[];
+  readonly correctiveHint?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -55,6 +56,7 @@ const SYSTEM_PROMPT = [
   'FEW-SHOT EXAMPLES:',
   '- SQLite WAL engineering guide + existing [databases, local-first] -> ["databases", "sqlite", "local-first"]',
   '- Short TypeScript 5.8 release note + existing [typescript, tooling] -> ["typescript", "tooling"]',
+  '- Paywalled Medium preview on React compiler + existing [react, frontend] -> ["react", "frontend"]',
 ].join('\n');
 
 function truncateText(text: string, maxChars: number): string {
@@ -96,7 +98,11 @@ function isBareMetadataOnly(extracted: ExtractedContent): boolean {
   return !hasText && !hasTitle && !hasDescription && !hasUserNote;
 }
 
-function buildUserPrompt(extracted: ExtractedContent, existingTags: readonly string[]): string {
+function buildUserPrompt(
+  extracted: ExtractedContent,
+  existingTags: readonly string[],
+  correctiveHint?: string,
+): string {
   const activeVocab = existingTags.slice(0, MAX_ACTIVE_TAGS_IN_PROMPT);
   const parts: string[] = [
     '<existing_tags>',
@@ -134,6 +140,16 @@ function buildUserPrompt(extracted: ExtractedContent, existingTags: readonly str
   }
   parts.push('</capture_input>');
 
+  if (correctiveHint?.trim()) {
+    parts.push('');
+    parts.push('<schema_correction>');
+    parts.push(
+      'Your previous response failed JSON schema validation. Return ONLY a valid JSON object matching { "title": string, "summary": string, "tags": string[] (1-5 non-empty items) } with no extra properties.',
+    );
+    parts.push(`Validation error: ${correctiveHint.trim()}`);
+    parts.push('</schema_correction>');
+  }
+
   return parts.join('\n');
 }
 
@@ -149,7 +165,7 @@ export function createBookmarkSummarizer(
 
   return {
     async summarize(input: SummarizeInput): Promise<SummarizeResult> {
-      const { extracted, existingTags, signal } = input;
+      const { extracted, existingTags, correctiveHint, signal } = input;
 
       // ADR-0006: Deterministically skip LLM for bare Metadata-Only URLs with zero context
       if (isBareMetadataOnly(extracted)) {
@@ -163,7 +179,7 @@ export function createBookmarkSummarizer(
 
       const response = await options.llm.generateStructured({
         systemPrompt: SYSTEM_PROMPT,
-        userPrompt: buildUserPrompt(extracted, existingTags),
+        userPrompt: buildUserPrompt(extracted, existingTags, correctiveHint),
         schema: bookmarkSummaryOutputSchema,
         timeoutMs,
         signal,
