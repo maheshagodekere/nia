@@ -4,8 +4,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import type Database from 'better-sqlite3';
-import { openDatabase, type NiaDatabase } from '../db/index.js';
-import { verifySqliteIntegrity } from './backup.js';
+import { openDatabase, verifySqliteIntegrity, type NiaDatabase } from '../db/index.js';
 
 export interface RestorePostHookContext {
   readonly db: NiaDatabase;

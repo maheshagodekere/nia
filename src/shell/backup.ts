@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
-import { applyConnectionPragmas } from '../db/index.js';
+import { applyConnectionPragmas, verifySqliteIntegrity } from '../db/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -52,18 +52,6 @@ function formatUtcTimestampSlug(date: Date): string {
   const mm = pad2(date.getUTCMinutes());
   const ss = pad2(date.getUTCSeconds());
   return `${y}-${m}-${d}-${hh}${mm}${ss}`;
-}
-
-export function verifySqliteIntegrity(dbFilePath: string): { readonly ok: boolean; readonly details: readonly string[] } {
-  const checkDb = new Database(dbFilePath, { readonly: true });
-  try {
-    const rows = checkDb.pragma('integrity_check') as Array<Record<string, unknown>>;
-    const messages = rows.map((row) => String(Object.values(row)[0] ?? ''));
-    const ok = messages.length === 1 && messages[0] === 'ok';
-    return { ok, details: messages };
-  } finally {
-    checkDb.close();
-  }
 }
 
 export function writeFileAtomically(filePath: string, content: string | Buffer, mode: number): void {

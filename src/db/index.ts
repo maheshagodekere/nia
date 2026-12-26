@@ -58,3 +58,18 @@ export function runMigrations(
 ): void {
   migrate(db, { migrationsFolder });
 }
+
+export function verifySqliteIntegrity(dbFilePath: string): {
+  readonly ok: boolean;
+  readonly details: readonly string[];
+} {
+  const checkDb = new Database(dbFilePath, { readonly: true });
+  try {
+    const rows = checkDb.pragma('integrity_check') as Array<Record<string, unknown>>;
+    const messages = rows.map((row) => String(Object.values(row)[0] ?? ''));
+    const ok = messages.length === 1 && messages[0] === 'ok';
+    return { ok, details: messages };
+  } finally {
+    checkDb.close();
+  }
+}

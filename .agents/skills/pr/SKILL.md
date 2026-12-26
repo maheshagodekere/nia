@@ -167,4 +167,10 @@ Execution-based evidence is A-tier. Test results, console output. Show the exact
 
 Describe whether it's a one-way or two-way door. You can walk back through two-way doors, but not one-way doors. A PR that is cheap to roll back is lower risk. Changes that involve destructive actions or hard-to-reverse decisions are one-way doors.
 
+Treat any PR touching these Nia surfaces as a **One-way door** and state explicit migration/rollback steps:
+- **SQLite schema & FTS5 migrations** (`drizzle/`, `src/db/schema.ts`, `src/db/fts.ts`) — forward-only on live `/var/lib/nia/nia.db`; requires verified pre-migration backup.
+- **URL canonicalization** (`src/capabilities/bookmark/url.ts`) — changes `canonical_url` dedup keys for existing **Bookmarks** and **Captures**.
+- **Auth, CSRF, & host boundaries** (`src/shell/auth.ts`, `src/shell/config.ts`) — regressions risk Tailscale lockout or unintended exposure.
+- **Supervision, deploy, & backup/restore scripts** (`deploy/systemd/`, `scripts/{deploy,restore,notify-failure}.sh`, `src/shell/{backup,restore}.ts`) — affects live Ubuntu availability and recovery guarantees.
+
 The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.

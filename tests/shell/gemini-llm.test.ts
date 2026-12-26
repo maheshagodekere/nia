@@ -433,10 +433,52 @@ describe('GeminiLlmClient', () => {
 
     const client = createLlmClientFromConfig({
       llmProvider: 'gemini',
-      llmModel: 'gemini-2.5-flash',
+      llmModel: DEFAULT_LLM_MODEL,
       llmThinkingLevel: 'minimal',
       geminiApiKey: 'AIzaSyTestKey123',
     });
     expect(client).toBeInstanceOf(GeminiLlmClient);
+  });
+
+  it('pins every LLM_THINKING_LEVEL against DEFAULT_LLM_MODEL to the model-family-valid thinkingConfig contract', async () => {
+    const isGemini25 = /(?:^|\/)gemini-2\.5(?:-|$)/i.test(DEFAULT_LLM_MODEL);
+    const levels = ['minimal', 'low', 'medium', 'high'] as const;
+
+    for (const level of levels) {
+      let observed: GeminiGenerateContentParams | undefined;
+      const client = new GeminiLlmClient({
+        apiKey: 'AIzaSyTestKey123',
+        model: DEFAULT_LLM_MODEL,
+        thinkingLevel: level,
+        generateContent: async (params) => {
+          observed = params;
+          return {
+            text: JSON.stringify({
+              title: 'Contract Check',
+              summary: 'Verifies thinkingConfig against DEFAULT_LLM_MODEL.',
+              tags: ['gemini'],
+            }),
+          };
+        },
+      });
+
+      await client.generateStructured({
+        systemPrompt: 'System',
+        userPrompt: 'User',
+        schema: sampleSchema,
+      });
+
+      expect(observed?.model).toBe(DEFAULT_LLM_MODEL);
+      const thinkingConfig = observed?.config?.thinkingConfig;
+      expect(thinkingConfig).toBeDefined();
+
+      if (isGemini25) {
+        expect(typeof thinkingConfig?.thinkingBudget).toBe('number');
+        expect(thinkingConfig).not.toHaveProperty('thinkingLevel');
+      } else {
+        expect(thinkingConfig?.thinkingLevel).toBeDefined();
+        expect(thinkingConfig).not.toHaveProperty('thinkingBudget');
+      }
+    }
   });
 });

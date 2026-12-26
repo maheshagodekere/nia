@@ -125,12 +125,32 @@ describe('Bookmark HTTP API and Shell /api/events SSE stream', () => {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
 
-    eventBus.emit('bookmark:created', { bookmarkId: 42, title: 'SQLite WAL Guide' });
+    const sampleBookmark = {
+      id: 42,
+      canonicalUrl: 'https://example.com/sqlite-wal',
+      rawUrl: 'https://example.com/sqlite-wal',
+      resolvedUrl: null,
+      domain: 'example.com',
+      platform: 'web' as const,
+      title: 'SQLite WAL Guide',
+      summary: 'Explains WAL mode.',
+      userNote: null,
+      author: null,
+      publishedAt: null,
+      completeness: 'full' as const,
+      completenessReason: null,
+      extractorUsed: 'stage2:http+defuddle',
+      tags: [{ id: 1, name: 'sqlite' }],
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+
+    eventBus.emit('bookmark:created', { bookmark: sampleBookmark });
 
     const { value } = await reader.read();
     const chunk = decoder.decode(value);
     expect(chunk).toContain('event: bookmark:created');
-    expect(chunk).toContain('"bookmarkId":42');
+    expect(chunk).toContain('"id":42');
     expect(chunk).toContain('"title":"SQLite WAL Guide"');
 
     controller.abort();
@@ -173,20 +193,46 @@ describe('Bookmark HTTP API and Shell /api/events SSE stream', () => {
     const hbChunk = decoder.decode((await reader.read()).value);
     expect(hbChunk).toBe(': keepalive\n\n');
 
-    const eventTypes = [
-      'bookmark:capture_updated',
-      'bookmark:created',
-      'bookmark:updated',
-      'bookmark:deleted',
-      'bookmark:tags_updated',
-    ] as const;
+    const sampleBookmark = {
+      id: 7,
+      canonicalUrl: 'https://example.com/events',
+      rawUrl: 'https://example.com/events',
+      resolvedUrl: null,
+      domain: 'example.com',
+      platform: 'web' as const,
+      title: 'Typed SSE Events',
+      summary: 'Verifies typed ShellEventMap delivery.',
+      userNote: null,
+      author: null,
+      publishedAt: null,
+      completeness: 'full' as const,
+      completenessReason: null,
+      extractorUsed: 'stage2:http+defuddle',
+      tags: [{ id: 1, name: 'sse' }],
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
 
-    for (const type of eventTypes) {
-      eventBus.emit(type, { ok: true, type });
-      const chunk = decoder.decode((await reader.read()).value);
-      expect(chunk).toContain(`event: ${type}`);
-      expect(chunk).toContain(`"type":"${type}"`);
-    }
+    eventBus.emit('bookmark:capture_updated', {
+      captureId: 1,
+      status: 'queued',
+      kind: 'capture',
+      targetBookmarkId: null,
+      canonicalUrl: sampleBookmark.canonicalUrl,
+    });
+    expect(decoder.decode((await reader.read()).value)).toContain('event: bookmark:capture_updated');
+
+    eventBus.emit('bookmark:created', { bookmark: sampleBookmark });
+    expect(decoder.decode((await reader.read()).value)).toContain('event: bookmark:created');
+
+    eventBus.emit('bookmark:updated', { bookmark: sampleBookmark, upgraded: true });
+    expect(decoder.decode((await reader.read()).value)).toContain('event: bookmark:updated');
+
+    eventBus.emit('bookmark:deleted', { bookmarkId: sampleBookmark.id });
+    expect(decoder.decode((await reader.read()).value)).toContain('event: bookmark:deleted');
+
+    eventBus.emit('bookmark:tags_updated', { reason: 'tag_added', bookmarkId: sampleBookmark.id });
+    expect(decoder.decode((await reader.read()).value)).toContain('event: bookmark:tags_updated');
 
     controller.abort();
     await reader.cancel();

@@ -3,26 +3,26 @@ import {
   normalizeTag,
   type CompletenessCounts,
   type CompletenessFilter,
-  type FailedCaptureItem,
+  type FailedCapture,
   type OpsWarning,
-  type TagCountItem,
   type TagFilterMode,
+  type TagWithCount,
 } from '../lib/types';
 import { AlertIcon, CheckIcon, CloseIcon, PencilIcon, RefreshIcon } from './Icons';
 
 interface SidebarProps {
   readonly completenessCounts: CompletenessCounts;
   readonly completenessFilter: CompletenessFilter;
-  readonly allTags: readonly TagCountItem[];
+  readonly allTags: readonly TagWithCount[];
   readonly selectedTags: readonly string[];
   readonly tagFilterMode: TagFilterMode;
-  readonly failedCaptures: readonly FailedCaptureItem[];
+  readonly failedCaptures: readonly FailedCapture[];
   readonly opsWarnings: readonly OpsWarning[];
   readonly onSetCompletenessFilter: (value: CompletenessFilter) => void;
   readonly onToggleTag: (tagName: string) => void;
   readonly onSetTagFilterMode: (mode: TagFilterMode) => void;
   readonly onRenameOrMergeTag: (
-    tag: TagCountItem,
+    tag: TagWithCount,
     targetName: string,
     confirmMerge: boolean,
   ) => Promise<void>;
@@ -58,10 +58,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const [tagSearch, setTagSearch] = useState('');
   const [showFailedPanel, setShowFailedPanel] = useState(false);
-  const [renamingTag, setRenamingTag] = useState<TagCountItem | null>(null);
+  const [renamingTag, setRenamingTag] = useState<TagWithCount | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
-  const [pendingMergeTarget, setPendingMergeTarget] = useState<TagCountItem | null>(null);
+  const [pendingMergeTarget, setPendingMergeTarget] = useState<TagWithCount | null>(null);
   const [busyTagId, setBusyTagId] = useState<number | null>(null);
 
   const visibleSidebarTags = useMemo(() => {
@@ -69,7 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return q ? allTags.filter((t) => t.name.includes(q)) : allTags;
   }, [allTags, tagSearch]);
 
-  const startRename = (tag: TagCountItem) => {
+  const startRename = (tag: TagWithCount) => {
     setRenamingTag(tag);
     setRenameDraft(tag.name);
     setRenameError(null);

@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { MAX_BOOKMARK_TAGS, normalizeTag, type TagCountItem } from '../lib/types';
+import { MAX_BOOKMARK_TAGS, normalizeTag, type TagWithCount } from '../lib/types';
 import { PlusIcon } from './Icons';
 
 interface TagInputProps {
   readonly existingBookmarkTags: readonly string[];
-  readonly allTags: readonly TagCountItem[];
+  readonly allTags: readonly TagWithCount[];
   readonly onAdd: (rawTag: string) => Promise<string | null>;
   readonly onEditingChange?: (editing: boolean) => void;
 }

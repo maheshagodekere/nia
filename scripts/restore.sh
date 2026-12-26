@@ -43,6 +43,7 @@ echo "[nia-restore] Stopping ${NIA_SERVICE}..."
 systemctl stop "$NIA_SERVICE"
 
 RESTORE_SUCCEEDED=0
+# shellcheck disable=SC2329
 cleanup_on_error() {
   if [[ "$RESTORE_SUCCEEDED" -ne 1 ]]; then
     echo "[nia-restore] Restore aborted; ${NIA_SERVICE} remains stopped. Inspect output above before starting." >&2
@@ -64,7 +65,7 @@ systemctl start "$NIA_SERVICE"
 
 HEALTH_URL="http://127.0.0.1:${PORT}/api/health"
 echo "[nia-restore] Verifying ${HEALTH_URL}..."
-for attempt in $(seq 1 "$HEALTH_RETRIES"); do
+for ((attempt = 1; attempt <= HEALTH_RETRIES; attempt++)); do
   if curl -fsS --max-time 3 "$HEALTH_URL" | grep -q '"ok":true'; then
     RESTORE_SUCCEEDED=1
     echo "[nia-restore] Restore verified and ${NIA_SERVICE} is healthy (attempt ${attempt}/${HEALTH_RETRIES})."

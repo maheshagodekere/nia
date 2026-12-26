@@ -328,6 +328,8 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
     eventBus.emit('bookmark:capture_updated', {
       captureId: 500,
       status: 'extracting',
+      kind: 'capture',
+      targetBookmarkId: null,
       canonicalUrl: 'https://news.example.com/fresh',
     });
 
@@ -346,6 +348,8 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
     eventBus.emit('bookmark:capture_updated', {
       captureId: 500,
       status: 'completed',
+      kind: 'capture',
+      targetBookmarkId: createdAtTop.id,
       bookmarkId: createdAtTop.id,
       canonicalUrl: createdAtTop.canonicalUrl,
     });
@@ -628,18 +632,45 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
           autoStartWorker: false,
           extractionPorts: {
             dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-            httpFetch: async () => {
+          },
+          platformAdapters: {
+            medium: async (adapterCtx) => {
               if (extractMode === 'partial') {
                 return {
-                  status: 200,
-                  headers: { 'content-type': 'text/html; charset=utf-8' },
-                  body: '<!doctype html><html><head><title>Preview</title><meta property="og:description" content="Short preview only." /></head><body><p>Teaser.</p></body></html>',
+                  rawUrl: adapterCtx.rawUrl,
+                  canonicalUrl: adapterCtx.canonicalUrl,
+                  resolvedUrl: null,
+                  resolvedCanonicalUrl: null,
+                  domain: adapterCtx.domain,
+                  platform: 'medium',
+                  title: 'Preview',
+                  description: 'Short preview only.',
+                  author: null,
+                  publishedAt: null,
+                  extractedText: 'Short preview only.',
+                  userNote: adapterCtx.userNote,
+                  completeness: 'partial',
+                  completenessReason: 'paywalled',
+                  extractorUsed: 'stage1:medium',
                 };
               }
               return {
-                status: 200,
-                headers: { 'content-type': 'text/html; charset=utf-8' },
-                body: `<!doctype html><html><head><title>Recovered Full Guide</title></head><body><article><h1>Recovered Full Guide</h1><p>${'Full article body recovered via real Capture worker Re-extract flow. '.repeat(6)}</p></article></body></html>`,
+                rawUrl: adapterCtx.rawUrl,
+                canonicalUrl: adapterCtx.canonicalUrl,
+                resolvedUrl: null,
+                resolvedCanonicalUrl: null,
+                domain: adapterCtx.domain,
+                platform: 'medium',
+                title: 'Recovered Full Guide',
+                description: null,
+                author: null,
+                publishedAt: null,
+                extractedText:
+                  'Full article body recovered via real Capture worker Re-extract flow. '.repeat(6),
+                userNote: adapterCtx.userNote,
+                completeness: 'full',
+                completenessReason: null,
+                extractorUsed: 'stage1:medium',
               };
             },
           },

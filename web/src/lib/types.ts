@@ -3,13 +3,36 @@ import {
   type CompletenessReason,
   type ExtractionCompleteness,
 } from '../../../src/capabilities/bookmark/completeness.js';
+import type {
+  BookmarkCaptureUpdatedEvent,
+  BookmarkCreatedEvent,
+  BookmarkDeletedEvent,
+  BookmarkDto,
+  BookmarkEventMap,
+  BookmarkTagDto,
+  BookmarkTagsUpdatedEvent,
+  BookmarkUpdatedEvent,
+  CompletenessCounts,
+} from '../../../src/capabilities/bookmark/events.js';
 import {
   MAX_BOOKMARK_TAGS,
   normalizeTag,
 } from '../../../src/capabilities/bookmark/tags.js';
 
 export { COMPLETENESS_REASON_LABELS, MAX_BOOKMARK_TAGS, normalizeTag };
-export type { CompletenessReason, ExtractionCompleteness };
+export type {
+  BookmarkCaptureUpdatedEvent,
+  BookmarkCreatedEvent,
+  BookmarkDeletedEvent,
+  BookmarkDto,
+  BookmarkEventMap,
+  BookmarkTagDto,
+  BookmarkTagsUpdatedEvent,
+  BookmarkUpdatedEvent,
+  CompletenessCounts,
+  CompletenessReason,
+  ExtractionCompleteness,
+};
 
 export interface CapabilitySummary {
   readonly id: string;
@@ -18,52 +41,20 @@ export interface CapabilitySummary {
   readonly routePath: string;
 }
 
-export interface BookmarkTagItem {
-  readonly id: number;
-  readonly name: string;
-}
-
-export interface BookmarkItem {
-  readonly id: number;
-  readonly canonicalUrl: string;
-  readonly rawUrl: string;
-  readonly resolvedUrl: string | null;
-  readonly domain: string;
-  readonly platform: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly userNote: string | null;
-  readonly author: string | null;
-  readonly publishedAt: number | null;
-  readonly completeness: ExtractionCompleteness;
-  readonly completenessReason: CompletenessReason;
-  readonly extractorUsed: string;
-  readonly tags: readonly BookmarkTagItem[];
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
-export interface CompletenessCounts {
-  readonly all: number;
-  readonly full: number;
-  readonly partial: number;
-  readonly metadata_only: number;
-}
-
 export interface BookmarksResponse {
-  readonly items: readonly BookmarkItem[];
+  readonly items: readonly BookmarkDto[];
   readonly nextCursor: string | null;
   readonly totalMatching: number;
   readonly completenessCounts: CompletenessCounts;
 }
 
-export interface TagCountItem {
+export interface TagWithCount {
   readonly id: number;
   readonly name: string;
   readonly count: number;
 }
 
-export interface FailedCaptureItem {
+export interface FailedCapture {
   readonly id: number;
   readonly kind: 'capture' | 'reextract';
   readonly targetBookmarkId: number | null;
@@ -92,6 +83,21 @@ export type CompletenessFilter = 'all' | ExtractionCompleteness;
 export interface ParsedSummary {
   readonly lead: string;
   readonly bullets: readonly string[];
+}
+
+export function onBookmarkSseEvent<K extends keyof BookmarkEventMap>(
+  eventSource: EventSource,
+  type: K,
+  handler: (data: BookmarkEventMap[K]) => void,
+): void {
+  eventSource.addEventListener(type, (event) => {
+    try {
+      const data = JSON.parse((event as MessageEvent<string>).data) as BookmarkEventMap[K];
+      handler(data);
+    } catch {
+      // Ignore malformed SSE payload
+    }
+  });
 }
 
 /**

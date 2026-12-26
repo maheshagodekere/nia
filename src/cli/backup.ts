@@ -28,7 +28,7 @@ async function main(): Promise<void> {
     parseArgValue(args, '--backup-dir') ?? process.env.BACKUP_DIR ?? '/var/lib/nia/backups';
   const remoteTarget =
     parseArgValue(args, '--remote') ?? process.env.BACKUP_REMOTE_TARGET ?? undefined;
-  const healthcheckUrl = process.env.HEALTHCHECK_PING_URL?.trim() || undefined;
+  const backupHealthcheckUrl = process.env.BACKUP_HEALTHCHECK_PING_URL?.trim() || undefined;
 
   const result = await runOnlineBackup({
     dbPath,
@@ -53,8 +53,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  if (healthcheckUrl) {
-    await pingHealthcheck(healthcheckUrl);
+  if (backupHealthcheckUrl) {
+    await pingHealthcheck(backupHealthcheckUrl);
   }
 }
 

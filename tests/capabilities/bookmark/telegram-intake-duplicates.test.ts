@@ -219,9 +219,9 @@ describe('Telegram multi-URL intake, forward_origin, crash-replay dedup, and dup
 
   it('emits bookmark:updated SSE when a duplicate Telegram forward appends a distinct userNote', async () => {
     const harness = createHarness();
-    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const events: Array<import('../../../src/shell/events.js').ShellEvent> = [];
     harness.shell.eventBus.subscribe((ev) => {
-      events.push({ type: ev.type, data: ev.data as Record<string, unknown> });
+      events.push(ev);
     });
 
     harness.telegram.enqueueMessage({
@@ -244,7 +244,7 @@ describe('Telegram multi-URL intake, forward_origin, crash-replay dedup, and dup
 
     const updatedEv = events.find((e) => e.type === 'bookmark:updated');
     expect(updatedEv).toBeDefined();
-    expect((updatedEv!.data.bookmark as { userNote?: string }).userNote).toBe(
+    expect(updatedEv?.type === 'bookmark:updated' ? updatedEv.data.bookmark.userNote : undefined).toBe(
       'Initial note\n\nSecond appended note',
     );
   });
