@@ -375,4 +375,91 @@ describe('Telegram poller, HttpTelegramApiClient, allowlist, 409 backoff, and 4-
     // Unmatched fallback hint
     expect(fake.sentMessages[5]!.text).toContain('/help');
   });
+
+  it('tracks Telegram poller health (lastPollAt, conflictStreak, consecutiveErrors, lastError) and resets on recovery', async () => {
+    const testDb = setupDb();
+    const clock = new FakeClock(1_700_000_000_000);
+    const fake = new FakeTelegramApiClient(101);
+    const pollErrors: Array<{ status?: number; conflictStreak: number; consecutiveErrors: number }> = [];
+
+    let shouldThrow409 = false;
+    const flakyTelegram = {
+      ...fake,
+      deleteWebhook: (p?: { readonly drop_pending_updates?: boolean }) => fake.deleteWebhook(p),
+      setMyCommands: (c: Parameters<FakeTelegramApiClient['setMyCommands']>[0]) => fake.setMyCommands(c),
+      sendMessage: (p: Parameters<FakeTelegramApiClient['sendMessage']>[0]) => fake.sendMessage(p),
+      editMessageText: (p: Parameters<FakeTelegramApiClient['editMessageText']>[0]) => fake.editMessageText(p),
+      answerCallbackQuery: (p: Parameters<FakeTelegramApiClient['answerCallbackQuery']>[0]) =>
+        fake.answerCallbackQuery(p),
+      async getUpdates(params: Parameters<FakeTelegramApiClient['getUpdates']>[0], signal?: AbortSignal) {
+        if (shouldThrow409) {
+          throw new TelegramApiError({
+            method: 'getUpdates',
+            status: 409,
+            description: 'Conflict: terminated by other getUpdates request',
+          });
+        }
+        return fake.getUpdates(params, signal);
+      },
+    };
+
+    const poller = createTelegramPoller({
+      db: testDb.db,
+      sqlite: testDb.sqlite,
+      telegram: flakyTelegram,
+      capabilities: [],
+      allowedUserId: 101,
+      clock,
+      onPollError(info) {
+        pollErrors.push({
+          status: info.status,
+          conflictStreak: info.conflictStreak,
+          consecutiveErrors: info.consecutiveErrors,
+        });
+      },
+    });
+
+    expect(poller.getHealth()).toMatchObject({
+      running: false,
+      lastPollAt: null,
+      conflictStreak: 0,
+      consecutiveErrors: 0,
+      lastError: null,
+      lastErrorAt: null,
+    });
+
+    // Successful poll records lastPollAt
+    await poller.pollOnce();
+    expect(poller.getHealth()).toMatchObject({
+      lastPollAt: 1_700_000_000_000,
+      conflictStreak: 0,
+      consecutiveErrors: 0,
+      lastError: null,
+    });
+
+    // 409 Conflict updates conflictStreak, consecutiveErrors, lastError, and triggers onPollError
+    clock.advance(5_000);
+    shouldThrow409 = true;
+    await expect(poller.pollOnce()).rejects.toThrow(/409/);
+    expect(poller.getHealth()).toMatchObject({
+      lastPollAt: 1_700_000_000_000,
+      conflictStreak: 1,
+      consecutiveErrors: 1,
+      lastErrorAt: 1_700_000_005_000,
+    });
+    expect(poller.getHealth().lastError).toContain('409');
+    expect(pollErrors).toEqual([{ status: 409, conflictStreak: 1, consecutiveErrors: 1 }]);
+
+    // Recovery clears conflict/error state and updates lastPollAt
+    clock.advance(5_000);
+    shouldThrow409 = false;
+    await poller.pollOnce();
+    expect(poller.getHealth()).toMatchObject({
+      lastPollAt: 1_700_000_010_000,
+      conflictStreak: 0,
+      consecutiveErrors: 0,
+      lastError: null,
+      lastErrorAt: null,
+    });
+  });
 });

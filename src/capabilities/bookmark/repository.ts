@@ -134,6 +134,24 @@ export type CompleteReextractResult =
   | { readonly kind: 'upgraded'; readonly bookmark: BookmarkDto }
   | { readonly kind: 'unchanged'; readonly bookmark: BookmarkDto }
   | { readonly kind: 'dismissed' };
+export interface BookmarkStatusMetrics {
+  readonly totalBookmarks: number;
+  readonly bookmarkCount: number;
+  readonly captures: {
+    readonly queued: number;
+    readonly extracting: number;
+    readonly summarizing: number;
+    readonly failed: number;
+  };
+  readonly queuedCaptures: number;
+  readonly failedCaptures: number;
+  readonly lastLlmError: {
+    readonly code: string;
+    readonly message: string;
+    readonly at: number;
+  } | null;
+}
+
 export interface BookmarkRepository {
   readonly db: NiaDatabase;
   readonly sqlite: Database.Database;
@@ -185,6 +203,7 @@ export interface BookmarkRepository {
   listActiveTagNames(limit?: number): string[];
   listBookmarks(options?: ListBookmarksQueryOptions): ListBookmarksResult;
   getCounts(): { readonly bookmarkCount: number; readonly queuedCaptures: number; readonly failedCaptures: number };
+  getStatusMetrics(): BookmarkStatusMetrics;
   findCaptureByReplayKey(chatId: number, messageId: number, canonicalUrl: string): CaptureRow | null;
   mergeActiveCaptureUserNote(
     captureId: number,
@@ -1016,25 +1035,71 @@ export function createBookmarkRepository(
     },
 
     getCounts() {
+      const metrics = this.getStatusMetrics();
+      return {
+        bookmarkCount: metrics.bookmarkCount,
+        queuedCaptures: metrics.queuedCaptures,
+        failedCaptures: metrics.failedCaptures,
+      };
+    },
+
+    getStatusMetrics(): BookmarkStatusMetrics {
       const bookmarkRow = db
         .select({ count: sql<number>`COUNT(*)` })
         .from(bookmarks)
         .get();
-      const queuedRow = db
-        .select({ count: sql<number>`COUNT(*)` })
+      const statusRows = db
+        .select({
+          status: captures.status,
+          count: sql<number>`COUNT(*)`,
+        })
         .from(captures)
-        .where(inArray(captures.status, ['queued', 'extracting', 'summarizing']))
-        .get();
-      const failedRow = db
-        .select({ count: sql<number>`COUNT(*)` })
+        .where(inArray(captures.status, ['queued', 'extracting', 'summarizing', 'failed']))
+        .groupBy(captures.status)
+        .all();
+
+      const byStatus: Record<string, number> = {};
+      for (const row of statusRows) {
+        byStatus[row.status] = Number(row.count ?? 0);
+      }
+
+      const queued = byStatus.queued ?? 0;
+      const extracting = byStatus.extracting ?? 0;
+      const summarizing = byStatus.summarizing ?? 0;
+      const failed = byStatus.failed ?? 0;
+      const totalBookmarks = Number(bookmarkRow?.count ?? 0);
+
+      const latestFailed = db
+        .select({
+          errorCode: captures.errorCode,
+          errorMessage: captures.errorMessage,
+          updatedAt: captures.updatedAt,
+        })
         .from(captures)
-        .where(eq(captures.status, 'failed'))
+        .where(and(eq(captures.status, 'failed'), isNotNull(captures.errorCode)))
+        .orderBy(desc(captures.updatedAt), desc(captures.id))
+        .limit(1)
         .get();
 
       return {
-        bookmarkCount: Number(bookmarkRow?.count ?? 0),
-        queuedCaptures: Number(queuedRow?.count ?? 0),
-        failedCaptures: Number(failedRow?.count ?? 0),
+        totalBookmarks,
+        bookmarkCount: totalBookmarks,
+        captures: {
+          queued,
+          extracting,
+          summarizing,
+          failed,
+        },
+        queuedCaptures: queued + extracting + summarizing,
+        failedCaptures: failed,
+        lastLlmError:
+          latestFailed && latestFailed.errorCode
+            ? {
+                code: latestFailed.errorCode,
+                message: latestFailed.errorMessage ?? latestFailed.errorCode,
+                at: latestFailed.updatedAt,
+              }
+            : null,
       };
     },
 

@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import type { CaptureRow } from '../../db/schema.js';
 import type { NiaDatabase } from '../../db/index.js';
-import type { Capability } from '../../shell/capability.js';
+import type { Capability, CapabilityOpsAlert } from '../../shell/capability.js';
 import { systemClock, type Clock } from '../../shell/clock.js';
 import type { ShellEventBus } from '../../shell/events.js';
 import type { LlmClient } from '../../shell/llm.js';
@@ -52,7 +52,10 @@ export interface BookmarkCapabilityDeps {
   readonly autoStartWorker?: boolean;
   readonly sleep?: SleepFn;
   readonly random?: RandomFn;
+  readonly onOpsAlert?: (alert: CapabilityOpsAlert) => void;
 }
+
+export const YTDLP_CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 3;
 
 export interface BookmarkCapabilityInstance extends Capability {
   readonly repository?: BookmarkRepository;
@@ -99,8 +102,27 @@ export function createBookmarkCapability(
     fetchWithBrowser:
       deps.extractionPorts?.fetchWithBrowser ?? ownedPlaywright?.fetchHtml,
   };
+  let consecutiveYtDlpFailures = 0;
+  let lastYtDlpError: string | null = null;
+
   const extractor = createUrlExtractor(extractionPorts, {
     platformAdapters: deps.platformAdapters,
+    onYtDlpResult(result) {
+      if (result.ok) {
+        consecutiveYtDlpFailures = 0;
+        lastYtDlpError = null;
+      } else {
+        consecutiveYtDlpFailures += 1;
+        lastYtDlpError = result.error ?? 'yt-dlp failed';
+        if (consecutiveYtDlpFailures >= YTDLP_CONSECUTIVE_FAILURE_ALERT_THRESHOLD) {
+          deps.onOpsAlert?.({
+            key: 'yt_dlp_consecutive_failures',
+            severity: 'warning',
+            message: `yt-dlp failed ${consecutiveYtDlpFailures} consecutive times (${lastYtDlpError.slice(0, 160)})`,
+          });
+        }
+      }
+    },
   });
   const summarizer = createBookmarkSummarizer({ llm: deps.llm });
   const statusReplies =
@@ -442,11 +464,34 @@ export function createBookmarkCapability(
       }
     },
     getStatus() {
-      const counts = repository.getCounts();
+      const metrics = repository.getStatusMetrics();
+      const alerts: CapabilityOpsAlert[] = [];
+      if (consecutiveYtDlpFailures >= YTDLP_CONSECUTIVE_FAILURE_ALERT_THRESHOLD) {
+        alerts.push({
+          key: 'yt_dlp_consecutive_failures',
+          severity: 'warning',
+          message: `yt-dlp failed ${consecutiveYtDlpFailures} consecutive times${
+            lastYtDlpError ? ` (${lastYtDlpError.slice(0, 160)})` : ''
+          }`,
+        });
+      }
+
+      const active = metrics.queuedCaptures;
+      const summaryParts = [
+        `${metrics.totalBookmarks} Bookmarks`,
+        `${active} active Captures`,
+        `${metrics.captures.failed} failed`,
+      ];
+
       return {
-        ok: true,
-        summary: `${counts.bookmarkCount} Bookmarks, ${counts.queuedCaptures} active Captures, ${counts.failedCaptures} failed`,
-        metrics: counts,
+        ok: alerts.length === 0,
+        summary: summaryParts.join(', '),
+        metrics: {
+          ...metrics,
+          consecutiveYtDlpFailures,
+          lastYtDlpError,
+        },
+        ...(alerts.length > 0 ? { alerts } : {}),
       };
     },
   };

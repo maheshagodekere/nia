@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBookmarkRepository } from '../../src/capabilities/bookmark/repository.js';
@@ -7,6 +10,9 @@ import type { Capability } from '../../src/shell/capability.js';
 import { FakeClock } from '../../src/shell/clock.js';
 import { createShellEventBus, type ShellEventBus } from '../../src/shell/events.js';
 import { createShellApp } from '../../src/shell/http.js';
+import { FakeLlmClient } from '../../src/shell/llm.js';
+import { createAssistantShell } from '../../src/shell/runtime.js';
+import { FakeTelegramApiClient } from '../helpers/shell-harness.js';
 import { createTestDatabase, type TestDatabase } from '../helpers/test-db.js';
 import { App } from '../../web/src/App';
 
@@ -491,5 +497,90 @@ describe('Tag Dashboard Variant A — Inline Curation, Failed Captures, Mobile D
     });
     expect(screen.queryByText('Arrived During Tag Edit')).toBeNull();
     expect(bm1.id).toBeGreaterThan(0);
+  });
+
+  it('renders subtle sidebar health warnings when /api/status reports stale backup or low disk and hides them completely when healthy', async () => {
+    const ONE_HOUR_MS = 60 * 60 * 1000;
+    const ONE_GIB = 1024 ** 3;
+    const nowMs = Date.parse('2026-05-10T12:00:00Z');
+    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nia-web-ops-'));
+    cleanups.push(() => fs.rmSync(backupDir, { recursive: true, force: true }));
+
+    const testDb = createTestDatabase('nia-web-ops-db-');
+    cleanups.push(() => testDb.cleanup());
+
+    // Start healthy: fresh 2h-old backup & 50 GB free / 100 GB total
+    fs.writeFileSync(
+      path.join(backupDir, 'last-backup.json'),
+      JSON.stringify({
+        timestamp: new Date(nowMs - 2 * ONE_HOUR_MS).toISOString(),
+        status: 'ok',
+        sizeBytes: 16_384,
+        filename: 'nia-fresh.db.gz',
+        remoteSyncStatus: 'skipped',
+      }),
+    );
+
+    let diskSample = { totalBytes: 100 * ONE_GIB, freeBytes: 50 * ONE_GIB };
+    const clock = new FakeClock(nowMs);
+    const shell = createAssistantShell({
+      db: testDb.db,
+      sqlite: testDb.sqlite,
+      allowedTelegramUserId: 123_456,
+      telegram: new FakeTelegramApiClient(123_456),
+      llm: new FakeLlmClient(() => ({ title: 'T', summary: 'S', tags: ['a'] })),
+      clock,
+      autoStartWorkers: false,
+      telegramPacer: false,
+      sseHeartbeatMs: 0,
+      ops: {
+        databasePath: testDb.dbPath,
+        backupDir,
+        dataDir: backupDir,
+        getDiskStats: () => diskSample,
+      },
+    });
+    cleanups.push(() => {
+      void shell.stop();
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      const absUrl = urlStr.startsWith('http') ? urlStr : `http://127.0.0.1:3000${urlStr}`;
+      const { signal: _jsdomSignal, ...rest } = init ?? {};
+      return shell.app.request(absUrl, rest);
+    }) as typeof fetch;
+
+    globalThis.EventSource = class extends FakeEventSource {
+      constructor(url: string) {
+        super(url, shell.eventBus);
+      }
+    } as unknown as typeof EventSource;
+
+    // 1. Healthy state -> ops warnings slot is completely absent from DOM
+    const { unmount } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Tag Dashboard/i)).toBeTruthy();
+    });
+    expect(screen.queryByTestId('ops-warnings')).toBeNull();
+    unmount();
+
+    // 2. Degraded state: stale backup (>36h) + low disk (<1 GB) -> subtle sidebar warning renders
+    fs.writeFileSync(
+      path.join(backupDir, 'last-backup.json'),
+      JSON.stringify({
+        timestamp: new Date(nowMs - 42 * ONE_HOUR_MS).toISOString(),
+        status: 'ok',
+        sizeBytes: 16_384,
+        filename: 'nia-stale.db.gz',
+        remoteSyncStatus: 'skipped',
+      }),
+    );
+    diskSample = { totalBytes: 20 * ONE_GIB, freeBytes: Math.floor(0.6 * ONE_GIB) };
+
+    render(<App />);
+    const warningBox = await screen.findByTestId('ops-warnings');
+    expect(within(warningBox).getByText(/Backup stale/i)).toBeTruthy();
+    expect(within(warningBox).getByText(/Low disk space/i)).toBeTruthy();
   });
 });

@@ -224,13 +224,19 @@ function selectPreferredVttFile(
   );
 }
 
+export interface YouTubeAdapterOptions {
+  readonly onYtDlpResult?: (result: { readonly ok: boolean; readonly error?: string }) => void;
+}
+
 /**
  * Creates a concurrency-1 bounded YouTube adapter (ADR-0002):
  * yt-dlp (--skip-download --no-simulate --dump-single-json --write-subs --write-auto-subs,
  * 30s hard kill, concurrency 1, manual English over auto captions, VTT dedup) ->
  * YouTube oEmbed -> Stage 4 floor. No cookies, no local Whisper.
  */
-export function createYouTubePlatformAdapter(): PlatformExtractorAdapter {
+export function createYouTubePlatformAdapter(
+  adapterOptions: YouTubeAdapterOptions = {},
+): PlatformExtractorAdapter {
   let ytdlpQueue: Promise<void> = Promise.resolve();
 
   async function withYtDlpConcurrencyOne<T>(fn: () => Promise<T>): Promise<T> {
@@ -287,6 +293,7 @@ export function createYouTubePlatformAdapter(): PlatformExtractorAdapter {
       }
 
       if (meta) {
+        adapterOptions.onYtDlpResult?.({ ok: true });
         const files = await fs.readdir(tmpDir).catch(() => [] as string[]);
         const vttFiles = files.filter((f) => f.toLowerCase().endsWith('.vtt')).sort();
         const chosenSub = selectPreferredVttFile(vttFiles, meta);
@@ -337,6 +344,12 @@ export function createYouTubePlatformAdapter(): PlatformExtractorAdapter {
           extractorUsed: 'stage1:youtube:yt-dlp',
         };
       }
+
+      // yt-dlp did not produce valid metadata JSON
+      adapterOptions.onYtDlpResult?.({
+        ok: false,
+        error: procRes.stderr.trim() || `yt-dlp exited with code ${procRes.exitCode}`,
+      });
 
       // Fallback: YouTube oEmbed
       const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(ctx.canonicalUrl)}&format=json`;

@@ -10,6 +10,7 @@ import {
   type ShellEventBus,
 } from './events.js';
 import type { ShellLogger } from './logger.js';
+import type { ShellStatusReport } from './ops.js';
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 
@@ -31,6 +32,8 @@ export interface ShellHttpOptions {
   readonly logger?: ShellLogger;
   /** Optional AbortSignal fired when graceful shutdown starts; closes active SSE streams. */
   readonly shutdownSignal?: AbortSignal;
+  /** Optional aggregated status report provider wired by Assistant Shell runtime (Ticket #26). */
+  readonly getStatusReport?: () => Promise<ShellStatusReport> | ShellStatusReport;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -94,6 +97,10 @@ export function createShellApp(options: ShellHttpOptions): Hono {
   });
 
   app.get('/api/status', async (c) => {
+    if (options.getStatusReport) {
+      const report = await options.getStatusReport();
+      return c.json(report);
+    }
     const capabilityStatuses: Record<string, unknown> = {};
     for (const capability of options.capabilities) {
       if (capability.getStatus) {

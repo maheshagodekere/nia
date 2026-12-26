@@ -20,6 +20,7 @@ import { createBookmarkRouter } from '../../src/capabilities/bookmark/router.js'
 import type { Capability } from '../../src/shell/capability.js';
 import { createShellEventBus } from '../../src/shell/events.js';
 import { createShellApp } from '../../src/shell/http.js';
+import { collectShellStatusReport } from '../../src/shell/ops.js';
 import { createTestDatabase } from '../helpers/test-db.js';
 
 interface MinimalPlaywrightPage {
@@ -130,6 +131,11 @@ async function runSmokeTest(): Promise<void> {
       routePath: '/bookmarks',
     },
     router: createBookmarkRouter({ repository: repo, eventBus }),
+    getStatus: () => ({
+      ok: true,
+      summary: `${repo.getCounts().bookmarkCount} Bookmarks`,
+      metrics: { ...repo.getStatusMetrics() },
+    }),
   };
 
   const app = createShellApp({
@@ -138,6 +144,22 @@ async function runSmokeTest(): Promise<void> {
     staticDir,
     eventBus,
     sseHeartbeatMs: 0,
+    getStatusReport: () =>
+      collectShellStatusReport({
+        sqlite: testDb.sqlite,
+        capabilities: [capability],
+        databasePath: testDb.dbPath,
+        getDiskStats: () => ({ totalBytes: 100 * 1024 ** 3, freeBytes: 50 * 1024 ** 3 }),
+        getPollerHealth: () => ({
+          running: true,
+          lastPollAt: Date.now(),
+          lastUpdateId: null,
+          conflictStreak: 0,
+          consecutiveErrors: 0,
+          lastError: null,
+          lastErrorAt: null,
+        }),
+      }),
   });
 
   const server = serve({
@@ -158,10 +180,11 @@ async function runSmokeTest(): Promise<void> {
     browser = await playwright.chromium.launch({ headless: true });
     const page = await browser.newPage();
 
-    // 1. Root redirects to /bookmarks and renders both seeded cards
+    // 1. Root redirects to /bookmarks, renders both seeded cards, and hides ops warnings when healthy
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
     await page.getByText('SQLite WAL Architecture').waitFor({ state: 'visible', timeout: 5000 });
     await page.getByText('Rust Async Runtime Notes').waitFor({ state: 'visible', timeout: 5000 });
+    await page.locator('[data-testid="ops-warnings"]').waitFor({ state: 'detached', timeout: 2000 });
     assert.ok(page.url().endsWith('/bookmarks'), `Expected /bookmarks redirect, got ${page.url()}`);
 
     // 2. Tag filtering syncs to URL and persists across reload

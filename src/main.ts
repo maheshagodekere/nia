@@ -49,6 +49,11 @@ async function main(): Promise<void> {
       host: config.host,
       logger,
     },
+    ops: {
+      databasePath: config.databasePath,
+      backupDir: config.backupDir,
+      healthcheckPingUrl: config.healthcheckPingUrl,
+    },
     closeDatabase: () => dbHandle.close(),
   });
 
