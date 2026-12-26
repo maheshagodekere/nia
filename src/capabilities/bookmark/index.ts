@@ -88,7 +88,16 @@ export function createBookmarkCapability(
     dashboardBaseUrl: deps.dashboardBaseUrl,
   });
 
-  const router = createBookmarkRouter({ repository });
+  const router = createBookmarkRouter({
+    repository,
+    eventBus: deps.eventBus,
+    clock,
+    onWakeWorker: () => {
+      if (deps.autoStartWorker !== false) {
+        worker.notify();
+      }
+    },
+  });
 
   return {
     metadata: {

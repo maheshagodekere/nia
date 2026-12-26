@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../web/src/App';
 
@@ -106,11 +106,11 @@ describe('Tag Dashboard SPA (Tracer Bullet)', () => {
     expect(
       screen.getByText('Atomic BEGIN IMMEDIATE transactions keep single-process queues crash-safe.'),
     ).toBeTruthy();
-    expect(screen.getByText('Must read for Nia architecture')).toBeTruthy();
+    expect(screen.getByText(/Must read for Nia architecture/)).toBeTruthy();
     expect(screen.getByText('#sqlite')).toBeTruthy();
     expect(screen.getByText('#local-first')).toBeTruthy();
-    expect(screen.getByText('Home Router Settings')).toBeTruthy();
-    expect(screen.getByText('Metadata-Only')).toBeTruthy();
+    const routerCard = screen.getByText('Home Router Settings').closest('article')!;
+    expect(within(routerCard).getByText('Metadata-Only')).toBeTruthy();
   });
 
   it('shows multi-Capability navigation chrome when more than one Capability is registered', async () => {

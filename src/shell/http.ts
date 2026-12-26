@@ -11,6 +11,8 @@ import {
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 
+export type IntervalScheduler = (callback: () => void, intervalMs: number) => () => void;
+
 export interface ShellHttpOptions {
   readonly sqlite: Database.Database;
   readonly capabilities: readonly Capability[];
@@ -18,6 +20,8 @@ export interface ShellHttpOptions {
   readonly eventBus?: ShellEventBus;
   /** Interval in ms for `: keepalive\n\n` SSE heartbeats. Set to 0 to disable in tests. */
   readonly sseHeartbeatMs?: number;
+  /** Optional interval scheduler injection for deterministic SSE heartbeat tests. */
+  readonly scheduleInterval?: IntervalScheduler;
   /** Optional auth/CSRF middleware extension seam (populated by Ticket #24). */
   readonly authMiddleware?: MiddlewareHandler;
 }
@@ -92,9 +96,7 @@ export function createShellApp(options: ShellHttpOptions): Hono {
           if (closed) return;
           closed = true;
           unsubscribe();
-          if (heartbeatTimer !== undefined) {
-            clearInterval(heartbeatTimer);
-          }
+          stopHeartbeat?.();
           abortSignal.removeEventListener('abort', safeClose);
           try {
             controller.close();
@@ -112,16 +114,23 @@ export function createShellApp(options: ShellHttpOptions): Hono {
           }
         });
 
-        const heartbeatTimer =
+        const sendKeepalive = () => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(': keepalive\n\n'));
+          } catch {
+            safeClose();
+          }
+        };
+
+        const stopHeartbeat: (() => void) | undefined =
           sseHeartbeatMs > 0
-            ? setInterval(() => {
-                if (closed) return;
-                try {
-                  controller.enqueue(encoder.encode(': keepalive\n\n'));
-                } catch {
-                  safeClose();
-                }
-              }, sseHeartbeatMs)
+            ? options.scheduleInterval
+              ? options.scheduleInterval(sendKeepalive, sseHeartbeatMs)
+              : (() => {
+                  const timer = setInterval(sendKeepalive, sseHeartbeatMs);
+                  return () => clearInterval(timer);
+                })()
             : undefined;
 
         cleanup = safeClose;
