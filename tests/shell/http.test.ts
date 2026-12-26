@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Hono } from 'hono';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBookmarkCapability } from '../../src/capabilities/bookmark/index.js';
 import { CapabilityRegistryError, type Capability } from '../../src/shell/capability.js';
-import { createShellApp } from '../../src/shell/http.js';
+import { createShellApp, DEFAULT_SSE_HEARTBEAT_MS } from '../../src/shell/http.js';
+import { createShellLogger } from '../../src/shell/logger.js';
 import { createTestDatabase, type TestDatabase } from '../helpers/test-db.js';
 
 describe('Assistant Shell HTTP API', () => {
@@ -124,5 +125,85 @@ describe('Assistant Shell HTTP API', () => {
 
     const apiMissingRes = await app.request('/api/does-not-exist');
     expect(apiMissingRes.status).toBe(404);
+  });
+
+  it('sends 25s : keepalive SSE heartbeats with no-cache/no-buffering headers and closes stream on shutdownSignal', async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
+
+    const testDb = setupDb();
+    const shutdownController = new AbortController();
+    const app = createShellApp({
+      sqlite: testDb.sqlite,
+      capabilities: [],
+      shutdownSignal: shutdownController.signal,
+    });
+
+    expect(DEFAULT_SSE_HEARTBEAT_MS).toBe(25_000);
+
+    const res = await app.request('/api/events');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('no-cache');
+    expect(res.headers.get('x-accel-buffering')).toBe('no');
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(decoder.decode(first.value)).toBe(': keepalive\n\n');
+
+    shutdownController.abort();
+    const closed = await reader.read();
+    expect(closed.done).toBe(true);
+  });
+
+  it('never leaks secrets in uncaught HTTP error responses or structured error logs', async () => {
+    const testDb = setupDb();
+    const botToken = '777888999:SecretBotTokenForHttpTest';
+    const geminiKey = 'AIzaSyHttpHandlerSecretKey1234567890';
+    const stderrLines: string[] = [];
+    const logger = createShellLogger({
+      level: 'info',
+      secrets: [botToken, geminiKey],
+      stdout: () => {},
+      stderr: (line) => stderrLines.push(line),
+    });
+
+    const failingRouter = new Hono();
+    failingRouter.get('/boom', () => {
+      throw new Error(
+        `Upstream error at https://api.telegram.org/bot${botToken}/sendMessage with key ${geminiKey}`,
+      );
+    });
+
+    const app = createShellApp({
+      sqlite: testDb.sqlite,
+      capabilities: [
+        {
+          metadata: {
+            id: 'boomcap',
+            name: 'Boom',
+            description: 'Throws',
+            routePath: '/boom',
+          },
+          router: failingRouter,
+        },
+      ],
+      logger,
+    });
+
+    const res = await app.request('/api/boomcap/boom');
+    expect(res.status).toBe(500);
+    const bodyText = await res.text();
+    expect(JSON.parse(bodyText)).toEqual({ error: 'internal_error' });
+    expect(bodyText).not.toContain(botToken);
+    expect(bodyText).not.toContain(geminiKey);
+
+    expect(stderrLines).toHaveLength(1);
+    expect(stderrLines[0]).not.toContain(botToken);
+    expect(stderrLines[0]).not.toContain(geminiKey);
+    expect(stderrLines[0]).toContain('/bot[REDACTED]/sendMessage');
   });
 });
