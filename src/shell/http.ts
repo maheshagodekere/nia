@@ -1,13 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { validateCapabilities, type Capability } from './capability.js';
+import {
+  createShellEventBus,
+  formatSseEvent,
+  type ShellEventBus,
+} from './events.js';
+
+export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 
 export interface ShellHttpOptions {
   readonly sqlite: Database.Database;
   readonly capabilities: readonly Capability[];
   readonly staticDir?: string;
+  readonly eventBus?: ShellEventBus;
+  /** Interval in ms for `: keepalive\n\n` SSE heartbeats. Set to 0 to disable in tests. */
+  readonly sseHeartbeatMs?: number;
+  /** Optional auth/CSRF middleware extension seam (populated by Ticket #24). */
+  readonly authMiddleware?: MiddlewareHandler;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -24,6 +36,8 @@ const CONTENT_TYPES: Record<string, string> = {
 export function createShellApp(options: ShellHttpOptions): Hono {
   validateCapabilities(options.capabilities);
 
+  const eventBus = options.eventBus ?? createShellEventBus();
+  const sseHeartbeatMs = options.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS;
   const app = new Hono();
 
   // Minimal unauthenticated loopback liveness check (ADR-0005, ADR-0008)
@@ -36,9 +50,96 @@ export function createShellApp(options: ShellHttpOptions): Hono {
     }
   });
 
+  if (options.authMiddleware) {
+    app.use('*', async (c, next) => {
+      if (c.req.path === '/api/health') {
+        return next();
+      }
+      return options.authMiddleware!(c, next);
+    });
+  }
+
   app.get('/api/capabilities', (c) => {
     return c.json({
       capabilities: options.capabilities.map((cap) => cap.metadata),
+    });
+  });
+
+  app.get('/api/status', async (c) => {
+    const capabilityStatuses: Record<string, unknown> = {};
+    for (const capability of options.capabilities) {
+      if (capability.getStatus) {
+        capabilityStatuses[capability.metadata.id] = await capability.getStatus();
+      }
+    }
+    return c.json({
+      ok: true,
+      capabilities: capabilityStatuses,
+    });
+  });
+
+  // Shared Assistant Shell SSE stream (ADR-0003)
+  app.get('/api/events', (c) => {
+    const encoder = new TextEncoder();
+    const abortSignal = c.req.raw.signal;
+    let cleanup: (() => void) | undefined;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+
+        const safeClose = () => {
+          if (closed) return;
+          closed = true;
+          unsubscribe();
+          if (heartbeatTimer !== undefined) {
+            clearInterval(heartbeatTimer);
+          }
+          abortSignal.removeEventListener('abort', safeClose);
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        };
+
+        const unsubscribe = eventBus.subscribe((event) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(formatSseEvent(event)));
+          } catch {
+            safeClose();
+          }
+        });
+
+        const heartbeatTimer =
+          sseHeartbeatMs > 0
+            ? setInterval(() => {
+                if (closed) return;
+                try {
+                  controller.enqueue(encoder.encode(': keepalive\n\n'));
+                } catch {
+                  safeClose();
+                }
+              }, sseHeartbeatMs)
+            : undefined;
+
+        cleanup = safeClose;
+        abortSignal.addEventListener('abort', safeClose, { once: true });
+      },
+      cancel() {
+        cleanup?.();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      },
     });
   });
 

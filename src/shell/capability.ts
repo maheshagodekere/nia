@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import type { TelegramDispatchContext, TelegramUpdate } from './telegram.js';
 
 export const SHELL_BUILTIN_COMMANDS = new Set(['start', 'help', 'status']);
 
@@ -16,22 +17,29 @@ export interface CapabilityCommand {
 
 /**
  * Minimal Telegram update envelope exposed across Assistant Shell and Capability boundaries.
- * Extended by the Telegram transport layer in Wave 2 without breaking Capability contracts.
  */
-export interface TelegramUpdateEnvelope {
-  readonly update_id: number;
-  readonly message?: Record<string, unknown>;
-  readonly callback_query?: Record<string, unknown>;
-}
+export type TelegramUpdateEnvelope = TelegramUpdate;
 
 export interface CapabilityTelegramSurface {
   readonly commands?: readonly CapabilityCommand[];
   readonly callbackPrefix?: string;
   /** Synchronous predicate evaluated in Capability registration order (first match wins). */
   match?(update: TelegramUpdateEnvelope): boolean;
-  handleCommand?(command: string, args: string, update: TelegramUpdateEnvelope): Promise<void>;
-  handleCallback?(callbackData: string, update: TelegramUpdateEnvelope): Promise<void>;
-  handleMessage?(update: TelegramUpdateEnvelope): Promise<void>;
+  handleCommand?(
+    command: string,
+    args: string,
+    update: TelegramUpdateEnvelope,
+    ctx?: TelegramDispatchContext,
+  ): Promise<void>;
+  handleCallback?(
+    callbackData: string,
+    update: TelegramUpdateEnvelope,
+    ctx?: TelegramDispatchContext,
+  ): Promise<void>;
+  handleMessage?(
+    update: TelegramUpdateEnvelope,
+    ctx?: TelegramDispatchContext,
+  ): Promise<void>;
 }
 
 export interface CapabilityStatus {
