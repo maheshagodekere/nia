@@ -12,6 +12,7 @@ import {
   type TelegramUpdate,
 } from '../../shell/telegram.js';
 import { compileFts5Query } from './fts-query.js';
+import type { CaptureStatus } from './completeness.js';
 import type { BookmarkDto, BookmarkRepository } from './repository.js';
 import { reconcileStatusReplyAfterOpen } from './status-sync.js';
 import { normalizeTag } from './tags.js';
@@ -815,7 +816,7 @@ export function createBookmarkTelegramRecall(
           }),
         );
 
-        let latestStatus: string = 'queued';
+        let latestStatus: CaptureStatus = 'queued';
         if (chatId !== undefined) {
           const handle = await ctx.statusReplies.openStatusReply(
             chatId,

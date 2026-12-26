@@ -14,14 +14,15 @@ import {
   triggerReextract,
 } from '../lib/api';
 import {
-  type BookmarkItem,
+  onBookmarkSseEvent,
+  type BookmarkDto,
   type CompletenessCounts,
   type CompletenessFilter,
-  type FailedCaptureItem,
+  type FailedCapture,
   type OpsWarning,
   type SortOrder,
-  type TagCountItem,
   type TagFilterMode,
+  type TagWithCount,
 } from '../lib/types';
 import {
   buildDashboardUrl,
@@ -41,7 +42,7 @@ const COMPLETENESS_DISPLAY: Record<CompletenessFilter, string> = {
   metadata_only: 'Metadata-Only',
 };
 
-interface ActiveCaptureBannerItem {
+interface ActiveCaptureBanner {
   readonly captureId: number;
   readonly status: string;
   readonly kind?: string;
@@ -73,8 +74,8 @@ export const TagDashboard: React.FC = () => {
   const [debouncedQuery, setDebouncedQuery] = useState<string>(initialUrl.q);
   const [sortOrder, setSortOrder] = useState<SortOrder>(initialUrl.sort);
 
-  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
-  const [focusedBookmark, setFocusedBookmark] = useState<BookmarkItem | null>(null);
+  const [bookmarks, setBookmarks] = useState<BookmarkDto[]>([]);
+  const [focusedBookmark, setFocusedBookmark] = useState<BookmarkDto | null>(null);
   const [focusNotFound, setFocusNotFound] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [totalMatching, setTotalMatching] = useState(0);
@@ -84,15 +85,15 @@ export const TagDashboard: React.FC = () => {
     partial: 0,
     metadata_only: 0,
   });
-  const [allTags, setAllTags] = useState<TagCountItem[]>([]);
-  const [failedCaptures, setFailedCaptures] = useState<FailedCaptureItem[]>([]);
+  const [allTags, setAllTags] = useState<TagWithCount[]>([]);
+  const [failedCaptures, setFailedCaptures] = useState<FailedCapture[]>([]);
   const [opsWarnings, setOpsWarnings] = useState<OpsWarning[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [reextractingIds, setReextractingIds] = useState<Set<number>>(() => new Set());
-  const [activeCaptures, setActiveCaptures] = useState<Map<number, ActiveCaptureBannerItem>>(
+  const [activeCaptures, setActiveCaptures] = useState<Map<number, ActiveCaptureBanner>>(
     () => new Map(),
   );
   const [pendingNewCount, setPendingNewCount] = useState(0);
@@ -283,161 +284,125 @@ export const TagDashboard: React.FC = () => {
     if (typeof EventSource === 'undefined') return;
     const eventSource = new EventSource('/api/events');
 
-    eventSource.addEventListener('bookmark:capture_updated', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          captureId?: number;
-          status?: string;
-          kind?: string;
-          targetBookmarkId?: number | null;
-          canonicalUrl?: string;
-          upgraded?: boolean;
-        };
-        const captureId = data.captureId;
-        const status = data.status;
-        if (typeof captureId !== 'number' || typeof status !== 'string') return;
+    onBookmarkSseEvent(eventSource, 'bookmark:capture_updated', (data) => {
+      const captureId = data.captureId;
+      const status = data.status;
+      if (typeof captureId !== 'number' || typeof status !== 'string') return;
 
-        if (status === 'queued' || status === 'extracting' || status === 'summarizing') {
-          setActiveCaptures((prev) => {
-            const next = new Map(prev);
-            next.set(captureId, {
-              captureId,
-              status,
-              kind: data.kind,
-              targetBookmarkId: data.targetBookmarkId,
-              domain: domainFromUrl(data.canonicalUrl),
-            });
-            return next;
+      if (status === 'queued' || status === 'extracting' || status === 'summarizing') {
+        setActiveCaptures((prev) => {
+          const next = new Map(prev);
+          next.set(captureId, {
+            captureId,
+            status,
+            kind: data.kind,
+            targetBookmarkId: data.targetBookmarkId,
+            domain: domainFromUrl(data.canonicalUrl),
           });
-        } else {
-          setActiveCaptures((prev) => {
-            if (!prev.has(captureId)) return prev;
-            const next = new Map(prev);
-            next.delete(captureId);
-            return next;
-          });
-
-          if (data.kind === 'reextract' && typeof data.targetBookmarkId === 'number') {
-            const targetId = data.targetBookmarkId;
-            setReextractingIds((prev) => {
-              if (!prev.has(targetId)) return prev;
-              const next = new Set(prev);
-              next.delete(targetId);
-              return next;
-            });
-            if (status === 'completed' && data.upgraded === false) {
-              showToast('Re-extract finished — Extraction Completeness unchanged');
-            }
-          }
-
-          if (status === 'failed' || status === 'dismissed') {
-            void fetchFailedCaptures().then(setFailedCaptures);
-          }
-        }
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
-
-    eventSource.addEventListener('bookmark:created', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          bookmark?: BookmarkItem;
-        };
-        const created = data.bookmark;
-        if (!created) return;
-
-        void refreshSidebarMeta();
-        setCompletenessCounts((prev) => ({
-          ...prev,
-          all: prev.all + 1,
-          [created.completeness]: prev[created.completeness] + 1,
-        }));
-
-        const fs = filterStateRef.current;
-        const isUnfilteredNewest =
-          fs.focusBookmarkId === null &&
-          fs.selectedTags.length === 0 &&
-          fs.completenessFilter === 'all' &&
-          fs.debouncedQuery.trim() === '' &&
-          fs.sortOrder === 'newest';
-        const isNearTop = (window.scrollY ?? 0) < 80;
-        const isEditing = editingCountRef.current > 0;
-
-        if (isUnfilteredNewest && isNearTop && !isEditing) {
-          setBookmarks((prev) => {
-            if (prev.some((item) => item.id === created.id)) return prev;
-            return [created, ...prev];
-          });
-          setTotalMatching((prev) => prev + 1);
-        } else if (fs.focusBookmarkId === null) {
-          setPendingNewCount((prev) => prev + 1);
-        }
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
-
-    eventSource.addEventListener('bookmark:updated', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          bookmark?: BookmarkItem;
-          upgraded?: boolean;
-        };
-        const updated = data.bookmark;
-        if (!updated) return;
-
-        const previous =
-          bookmarksRef.current.find((item) => item.id === updated.id) ??
-          (focusedBookmarkRef.current?.id === updated.id ? focusedBookmarkRef.current : null);
-
-        if (previous && previous.completeness !== updated.completeness) {
-          setCompletenessCounts((prev) => ({
-            ...prev,
-            [previous.completeness]: Math.max(0, prev[previous.completeness] - 1),
-            [updated.completeness]: prev[updated.completeness] + 1,
-          }));
-        }
-
-        setBookmarks((prev) =>
-          prev.map((item) => (item.id === updated.id ? updated : item)),
-        );
-        setFocusedBookmark((prev) => (prev && prev.id === updated.id ? updated : prev));
-        setReextractingIds((prev) => {
-          if (!prev.has(updated.id)) return prev;
-          const next = new Set(prev);
-          next.delete(updated.id);
+          return next;
+        });
+      } else {
+        setActiveCaptures((prev) => {
+          if (!prev.has(captureId)) return prev;
+          const next = new Map(prev);
+          next.delete(captureId);
           return next;
         });
 
-        if (data.upgraded) {
-          void refreshSidebarMeta();
-          showToast(
-            `Re-extract upgraded Bookmark to ${COMPLETENESS_DISPLAY[updated.completeness]}`,
-          );
+        if (data.kind === 'reextract' && typeof data.targetBookmarkId === 'number') {
+          const targetId = data.targetBookmarkId;
+          setReextractingIds((prev) => {
+            if (!prev.has(targetId)) return prev;
+            const next = new Set(prev);
+            next.delete(targetId);
+            return next;
+          });
+          if (status === 'completed' && data.upgraded === false) {
+            showToast('Re-extract finished — Extraction Completeness unchanged');
+          }
         }
-      } catch {
-        // Ignore malformed SSE payload
+
+        if (status === 'failed' || status === 'dismissed') {
+          void fetchFailedCaptures().then(setFailedCaptures);
+        }
       }
     });
 
-    eventSource.addEventListener('bookmark:deleted', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          bookmarkId?: number;
-        };
-        const deletedId = data.bookmarkId;
-        if (typeof deletedId !== 'number') return;
+    onBookmarkSseEvent(eventSource, 'bookmark:created', (data) => {
+      const created = data.bookmark;
+      if (!created) return;
 
-        setBookmarks((prev) => prev.filter((item) => item.id !== deletedId));
-        setFocusedBookmark((prev) => (prev && prev.id === deletedId ? null : prev));
+      void refreshSidebarMeta();
+      setCompletenessCounts((prev) => ({
+        ...prev,
+        all: prev.all + 1,
+        [created.completeness]: prev[created.completeness] + 1,
+      }));
+
+      const fs = filterStateRef.current;
+      const isUnfilteredNewest =
+        fs.focusBookmarkId === null &&
+        fs.selectedTags.length === 0 &&
+        fs.completenessFilter === 'all' &&
+        fs.debouncedQuery.trim() === '' &&
+        fs.sortOrder === 'newest';
+      const isNearTop = (window.scrollY ?? 0) < 80;
+      const isEditing = editingCountRef.current > 0;
+
+      if (isUnfilteredNewest && isNearTop && !isEditing) {
+        setBookmarks((prev) => {
+          if (prev.some((b) => b.id === created.id)) return prev;
+          return [created, ...prev];
+        });
+        setTotalMatching((prev) => prev + 1);
+      } else if (fs.focusBookmarkId === null) {
+        setPendingNewCount((prev) => prev + 1);
+      }
+    });
+
+    onBookmarkSseEvent(eventSource, 'bookmark:updated', (data) => {
+      const updated = data.bookmark;
+      if (!updated) return;
+
+      const previous =
+        bookmarksRef.current.find((b) => b.id === updated.id) ??
+        (focusedBookmarkRef.current?.id === updated.id ? focusedBookmarkRef.current : null);
+
+      if (previous && previous.completeness !== updated.completeness) {
+        setCompletenessCounts((prev) => ({
+          ...prev,
+          [previous.completeness]: Math.max(0, prev[previous.completeness] - 1),
+          [updated.completeness]: prev[updated.completeness] + 1,
+        }));
+      }
+
+      setBookmarks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+      setFocusedBookmark((prev) => (prev && prev.id === updated.id ? updated : prev));
+      setReextractingIds((prev) => {
+        if (!prev.has(updated.id)) return prev;
+        const next = new Set(prev);
+        next.delete(updated.id);
+        return next;
+      });
+
+      if (data.upgraded) {
         void refreshSidebarMeta();
-      } catch {
-        // Ignore malformed SSE payload
+        showToast(
+          `Re-extract upgraded Bookmark to ${COMPLETENESS_DISPLAY[updated.completeness]}`,
+        );
       }
     });
 
-    eventSource.addEventListener('bookmark:tags_updated', () => {
+    onBookmarkSseEvent(eventSource, 'bookmark:deleted', (data) => {
+      const deletedId = data.bookmarkId;
+      if (typeof deletedId !== 'number') return;
+
+      setBookmarks((prev) => prev.filter((b) => b.id !== deletedId));
+      setFocusedBookmark((prev) => (prev && prev.id === deletedId ? null : prev));
+      void refreshSidebarMeta();
+    });
+
+    onBookmarkSseEvent(eventSource, 'bookmark:tags_updated', () => {
       void fetchTags().then(setAllTags);
     });
 
@@ -512,7 +477,7 @@ export const TagDashboard: React.FC = () => {
   };
 
   const handleRenameOrMergeTag = async (
-    tag: TagCountItem,
+    tag: TagWithCount,
     targetName: string,
     confirmMerge: boolean,
   ): Promise<void> => {
@@ -530,17 +495,17 @@ export const TagDashboard: React.FC = () => {
   };
 
   const handleDeleteBookmark = async (bookmarkId: number): Promise<void> => {
-    const deletedItem =
+    const deletedBookmark =
       bookmarks.find((b) => b.id === bookmarkId) ??
       (focusedBookmark?.id === bookmarkId ? focusedBookmark : null);
     await deleteBookmarkApi(bookmarkId);
     setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
     setTotalMatching((prev) => Math.max(0, prev - 1));
-    if (deletedItem) {
+    if (deletedBookmark) {
       setCompletenessCounts((prev) => ({
         ...prev,
         all: Math.max(0, prev.all - 1),
-        [deletedItem.completeness]: Math.max(0, prev[deletedItem.completeness] - 1),
+        [deletedBookmark.completeness]: Math.max(0, prev[deletedBookmark.completeness] - 1),
       }));
     }
     if (focusBookmarkId === bookmarkId) {

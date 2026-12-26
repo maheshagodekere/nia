@@ -17,42 +17,13 @@ import {
   type CompletenessReason,
   type ExtractionCompleteness,
 } from './completeness.js';
+import type { BookmarkDto, BookmarkTagDto, CompletenessCounts } from './events.js';
 import { queryBookmarks, type ListBookmarksQueryOptions } from './queries.js';
 import { MAX_BOOKMARK_TAGS } from './tags.js';
 
+export type { BookmarkDto, BookmarkTagDto, CompletenessCounts };
+
 export const DEFAULT_CAPTURE_LEASE_MS = 120_000;
-
-export interface BookmarkTagDto {
-  readonly id: number;
-  readonly name: string;
-}
-
-export interface BookmarkDto {
-  readonly id: number;
-  readonly canonicalUrl: string;
-  readonly rawUrl: string;
-  readonly resolvedUrl: string | null;
-  readonly domain: string;
-  readonly platform: BookmarkPlatform;
-  readonly title: string;
-  readonly summary: string;
-  readonly userNote: string | null;
-  readonly author: string | null;
-  readonly publishedAt: number | null;
-  readonly completeness: ExtractionCompleteness;
-  readonly completenessReason: CompletenessReason;
-  readonly extractorUsed: string;
-  readonly tags: readonly BookmarkTagDto[];
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
-export interface CompletenessCounts {
-  readonly all: number;
-  readonly full: number;
-  readonly partial: number;
-  readonly metadata_only: number;
-}
 
 export interface ListBookmarksResult {
   readonly items: readonly BookmarkDto[];

@@ -70,7 +70,7 @@ systemctl restart "$NIA_SERVICE"
 
 HEALTH_URL="http://127.0.0.1:${PORT}/api/health"
 echo "[nia-deploy] Running local health smoke check against ${HEALTH_URL}..."
-for attempt in $(seq 1 "$HEALTH_RETRIES"); do
+for ((attempt = 1; attempt <= HEALTH_RETRIES; attempt++)); do
   if curl -fsS --max-time 3 "$HEALTH_URL" | grep -q '"ok":true'; then
     echo "[nia-deploy] Health check passed on attempt ${attempt}/${HEALTH_RETRIES}."
     exit 0

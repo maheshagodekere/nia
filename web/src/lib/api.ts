@@ -1,13 +1,13 @@
 import type {
-  BookmarkItem,
+  BookmarkDto,
   BookmarksResponse,
   CapabilitySummary,
   CompletenessFilter,
-  FailedCaptureItem,
+  FailedCapture,
   OpsWarning,
   SortOrder,
-  TagCountItem,
   TagFilterMode,
+  TagWithCount,
 } from './types';
 
 export interface FetchBookmarksParams {
@@ -119,32 +119,32 @@ export async function fetchBookmarks(
 export async function fetchBookmarkById(
   id: number,
   signal?: AbortSignal,
-): Promise<BookmarkItem | null> {
+): Promise<BookmarkDto | null> {
   const res = await fetch(`/api/bookmarks/${id}`, { signal });
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`Failed to fetch Bookmark #${id} (${res.status})`);
   }
-  const data = (await res.json()) as { bookmark?: BookmarkItem };
+  const data = (await res.json()) as { bookmark?: BookmarkDto };
   return data.bookmark ?? null;
 }
 
-export async function fetchTags(): Promise<TagCountItem[]> {
+export async function fetchTags(): Promise<TagWithCount[]> {
   try {
     const res = await fetch('/api/bookmarks/tags');
     if (!res.ok) return [];
-    const data = (await res.json()) as { tags?: TagCountItem[] };
+    const data = (await res.json()) as { tags?: TagWithCount[] };
     return Array.isArray(data.tags) ? data.tags : [];
   } catch {
     return [];
   }
 }
 
-export async function fetchFailedCaptures(): Promise<FailedCaptureItem[]> {
+export async function fetchFailedCaptures(): Promise<FailedCapture[]> {
   try {
     const res = await fetch('/api/bookmarks/captures/failed');
     if (!res.ok) return [];
-    const data = (await res.json()) as { captures?: FailedCaptureItem[] };
+    const data = (await res.json()) as { captures?: FailedCapture[] };
     return Array.isArray(data.captures) ? data.captures : [];
   } catch {
     return [];
@@ -172,14 +172,14 @@ export async function triggerReextract(
 export async function addTagToBookmarkApi(
   bookmarkId: number,
   name: string,
-): Promise<{ readonly ok: true; readonly bookmark: BookmarkItem; readonly tag: string } | { readonly ok: false; readonly message: string }> {
+): Promise<{ readonly ok: true; readonly bookmark: BookmarkDto; readonly tag: string } | { readonly ok: false; readonly message: string }> {
   const res = await fetch(`/api/bookmarks/${bookmarkId}/tags`, {
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({ name }),
   });
   const data = (await res.json().catch(() => ({}))) as {
-    bookmark?: BookmarkItem;
+    bookmark?: BookmarkDto;
     tag?: string;
     message?: string;
   };
@@ -192,7 +192,7 @@ export async function addTagToBookmarkApi(
 export async function removeTagFromBookmarkApi(
   bookmarkId: number,
   tagId: number,
-): Promise<BookmarkItem> {
+): Promise<BookmarkDto> {
   const res = await fetch(`/api/bookmarks/${bookmarkId}/tags/${tagId}`, {
     method: 'DELETE',
     headers: JSON_HEADERS,
@@ -200,7 +200,7 @@ export async function removeTagFromBookmarkApi(
   if (!res.ok) {
     throw new Error(`Failed to remove Tag (${res.status})`);
   }
-  const data = (await res.json()) as { bookmark: BookmarkItem };
+  const data = (await res.json()) as { bookmark: BookmarkDto };
   return data.bookmark;
 }
 

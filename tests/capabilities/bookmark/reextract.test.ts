@@ -303,9 +303,9 @@ describe('Safe non-downgrading Re-extract (via Composition-Root Harness)', () =>
     const saved = repo.findBookmarkByCanonicalUrl('https://sse.example.com/post')!;
     expect(saved.completeness).toBe('partial');
 
-    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const events: Array<import('../../../src/shell/events.js').ShellEvent> = [];
     const unsubscribe = harness.shell.eventBus.subscribe((ev) => {
-      events.push({ type: ev.type, data: ev.data as Record<string, unknown> });
+      events.push(ev);
     });
 
     // 1. Unchanged Re-extract emits kind='reextract', targetBookmarkId, upgraded=false
@@ -353,7 +353,7 @@ describe('Safe non-downgrading Re-extract (via Composition-Root Harness)', () =>
         (e) =>
           e.type === 'bookmark:updated' &&
           e.data.upgraded === true &&
-          (e.data.bookmark as { id?: number })?.id === saved.id,
+          e.data.bookmark.id === saved.id,
       ),
     ).toBe(true);
     expect(events.some((e) => e.type === 'bookmark:tags_updated')).toBe(true);

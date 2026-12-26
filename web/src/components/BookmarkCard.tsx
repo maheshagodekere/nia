@@ -3,15 +3,15 @@ import {
   formatRelativeDate,
   getCompletenessReasonLabel,
   parseSummary,
-  type BookmarkItem,
-  type TagCountItem,
+  type BookmarkDto,
+  type TagWithCount,
 } from '../lib/types';
 import { ExternalLinkIcon, NoteIcon, RefreshIcon, TrashIcon } from './Icons';
 import { TagInput } from './TagInput';
 
 interface BookmarkCardProps {
-  readonly bookmark: BookmarkItem;
-  readonly allTags: readonly TagCountItem[];
+  readonly bookmark: BookmarkDto;
+  readonly allTags: readonly TagWithCount[];
   readonly selectedTags: readonly string[];
   readonly isReextracting: boolean;
   readonly isFocused?: boolean;

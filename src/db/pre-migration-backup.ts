@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type Database from 'better-sqlite3';
-import { verifySqliteIntegrity } from '../shell/backup.js';
-import { runMigrations, type DatabaseHandle } from './index.js';
+import { runMigrations, verifySqliteIntegrity, type DatabaseHandle } from './index.js';
 
 const DEFAULT_MIGRATIONS_FOLDER = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
