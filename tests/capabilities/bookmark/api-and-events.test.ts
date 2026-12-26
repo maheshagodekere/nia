@@ -136,4 +136,60 @@ describe('Bookmark HTTP API and Shell /api/events SSE stream', () => {
     controller.abort();
     await reader.cancel();
   });
+
+  it('emits ~25s : keepalive heartbeats on GET /api/events via injected interval scheduler and delivers all bookmark:* event types', async () => {
+    const testDb = setupDb();
+    const eventBus = createShellEventBus();
+
+    let scheduledIntervalMs: number | null = null;
+    let triggerHeartbeat: (() => void) | null = null;
+    let cleared = false;
+
+    const app = createShellApp({
+      sqlite: testDb.sqlite,
+      capabilities: [],
+      eventBus,
+      scheduleInterval(callback, intervalMs) {
+        scheduledIntervalMs = intervalMs;
+        triggerHeartbeat = callback;
+        return () => {
+          cleared = true;
+        };
+      },
+    });
+
+    const controller = new AbortController();
+    const res = await app.request('/api/events', { signal: controller.signal });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('no-cache');
+    expect(res.headers.get('x-accel-buffering')).toBe('no');
+    expect(scheduledIntervalMs).toBe(25_000);
+    expect(triggerHeartbeat).not.toBeNull();
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    triggerHeartbeat!();
+    const hbChunk = decoder.decode((await reader.read()).value);
+    expect(hbChunk).toBe(': keepalive\n\n');
+
+    const eventTypes = [
+      'bookmark:capture_updated',
+      'bookmark:created',
+      'bookmark:updated',
+      'bookmark:deleted',
+      'bookmark:tags_updated',
+    ] as const;
+
+    for (const type of eventTypes) {
+      eventBus.emit(type, { ok: true, type });
+      const chunk = decoder.decode((await reader.read()).value);
+      expect(chunk).toContain(`event: ${type}`);
+      expect(chunk).toContain(`"type":"${type}"`);
+    }
+
+    controller.abort();
+    await reader.cancel();
+    expect(cleared).toBe(true);
+  });
 });

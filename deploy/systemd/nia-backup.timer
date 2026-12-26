@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Nia Verified SQLite Backup Timer
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=nia-backup.service
+
+[Install]
+WantedBy=timers.target

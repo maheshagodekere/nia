@@ -1,0 +1,43 @@
+[Unit]
+Description=Nia Single-User Personal Assistant
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+OnFailure=nia-notify-failure@%n.service
+
+[Service]
+Type=simple
+User=nia
+Group=nia
+WorkingDirectory=/opt/nia
+Environment=NODE_ENV=production
+Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/nia/ms-playwright
+EnvironmentFile=/etc/nia/nia.env
+ExecStart=/usr/bin/node /opt/nia/dist/main.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+
+# Security hardening (ADR-0008): /etc/nia/nia.env remains read-only outside ReadWritePaths
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/nia /tmp
+
+# Memory guardrails for CPU-only home Ubuntu PC (tunable to host RAM)
+MemoryHigh=2G
+MemoryMax=3G
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nia
+
+[Install]
+WantedBy=multi-user.target

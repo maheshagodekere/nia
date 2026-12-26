@@ -1,0 +1,20 @@
+[Unit]
+Description=Send Nia systemd failure alert to Telegram for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nia
+Group=nia
+EnvironmentFile=/etc/nia/nia.env
+ExecStart=/opt/nia/scripts/notify-failure.sh %i
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nia-notify-failure
