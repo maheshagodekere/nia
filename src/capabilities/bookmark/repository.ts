@@ -16,6 +16,7 @@ import type {
   CompletenessReason,
   ExtractionCompleteness,
 } from './completeness.js';
+import { queryBookmarks, type ListBookmarksQueryOptions } from './queries.js';
 
 export const DEFAULT_CAPTURE_LEASE_MS = 120_000;
 
@@ -98,6 +99,8 @@ export interface CompleteCaptureWithExistingBookmarkInput {
 }
 
 export interface BookmarkRepository {
+  readonly db: NiaDatabase;
+  readonly sqlite: Database.Database;
   enqueueCapture(input: EnqueueCaptureInput): CaptureRow;
   getCaptureById(id: number): CaptureRow | null;
   findActiveCaptureByCanonicalUrl(canonicalUrl: string): CaptureRow | null;
@@ -134,7 +137,7 @@ export interface BookmarkRepository {
   getBookmarkById(id: number): BookmarkDto | null;
   appendUserNote(bookmarkId: number, note: string, nowMs: number): { bookmark: BookmarkDto; added: boolean };
   listActiveTagNames(limit?: number): string[];
-  listBookmarks(options?: { readonly limit?: number }): ListBookmarksResult;
+  listBookmarks(options?: ListBookmarksQueryOptions): ListBookmarksResult;
   getCounts(): { readonly bookmarkCount: number; readonly queuedCaptures: number; readonly failedCaptures: number };
 }
 
@@ -212,6 +215,8 @@ export function createBookmarkRepository(
   }
 
   return {
+    db,
+    sqlite,
     enqueueCapture(input: EnqueueCaptureInput): CaptureRow {
       return runInImmediateTransaction(() => {
         const inserted = db
@@ -710,54 +715,8 @@ export function createBookmarkRepository(
       return rows.map((row) => row.name);
     },
 
-    listBookmarks(options = {}): ListBookmarksResult {
-      const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
-
-      const rows = db
-        .select()
-        .from(bookmarks)
-        .orderBy(desc(bookmarks.createdAt), desc(bookmarks.id))
-        .limit(limit + 1)
-        .all();
-
-      const hasMore = rows.length > limit;
-      const pageRows = hasMore ? rows.slice(0, limit) : rows;
-      const items = attachTags(pageRows);
-
-      const last = pageRows[pageRows.length - 1];
-      const nextCursor = hasMore && last ? `${last.createdAt}:${last.id}` : null;
-
-      const countRows = db
-        .select({
-          completeness: bookmarks.completeness,
-          count: sql<number>`COUNT(*)`,
-        })
-        .from(bookmarks)
-        .groupBy(bookmarks.completeness)
-        .all();
-
-      let full = 0;
-      let partial = 0;
-      let metadataOnly = 0;
-      for (const row of countRows) {
-        const c = Number(row.count);
-        if (row.completeness === 'full') full = c;
-        else if (row.completeness === 'partial') partial = c;
-        else if (row.completeness === 'metadata_only') metadataOnly = c;
-      }
-      const all = full + partial + metadataOnly;
-
-      return {
-        items,
-        nextCursor,
-        totalMatching: all,
-        completenessCounts: {
-          all,
-          full,
-          partial,
-          metadata_only: metadataOnly,
-        },
-      };
+    listBookmarks(options: ListBookmarksQueryOptions = {}): ListBookmarksResult {
+      return queryBookmarks(sqlite, options);
     },
 
     getCounts() {
